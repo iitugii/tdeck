@@ -25,7 +25,7 @@ static void favoritesEvent(lv_event_t *e)
 void LockScreenCreate(lv_obj_t *parent)
 {
     ThemeApplyScreen(parent);
-    ThemeCreateStatusBar(parent, "Lock Screen");
+    ThemeCreateStatusBar(parent);
 
     lv_obj_t *fish = lv_obj_create(parent);
     lv_obj_remove_style_all(fish);

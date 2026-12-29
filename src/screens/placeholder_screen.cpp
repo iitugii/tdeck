@@ -10,19 +10,17 @@ static void backEvent(lv_event_t *e)
 void PlaceholderScreenCreate(lv_obj_t *parent, AppScreen screen)
 {
     ThemeApplyScreen(parent);
-    const char *title = "Detail";
     const char *placeholder = "Placeholder content";
     switch (screen) {
-        case AppScreen::Brief: title = "Brief"; placeholder = "TODO: news, calendar, reminders"; break;
-        case AppScreen::Salons: title = "Salons"; placeholder = "TODO: salon sales and appointments"; break;
-        case AppScreen::Reef: title = "Reef"; placeholder = "TODO: Hydros reef readings"; break;
-        case AppScreen::HomeAssistant: title = "Home"; placeholder = "TODO: Home Assistant devices"; break;
-        case AppScreen::Mesh: title = "Mesh"; placeholder = "TODO: Meshtastic messages and nodes"; break;
-        case AppScreen::Weather: title = "Weather"; placeholder = "TODO: forecast and alerts"; break;
-        case AppScreen::Map: title = "Map"; placeholder = "TODO: map and GPS position"; break;
+        case AppScreen::Brief: placeholder = "TODO: news, calendar, reminders"; break;
+        case AppScreen::Salons: placeholder = "TODO: salon sales and appointments"; break;
+        case AppScreen::Reef: placeholder = "TODO: Hydros reef readings"; break;
+        case AppScreen::HomeAssistant: placeholder = "TODO: Home Assistant devices"; break;
+        case AppScreen::Mesh: placeholder = "TODO: Meshtastic messages and nodes"; break;
+        case AppScreen::Map: placeholder = "TODO: map and GPS position"; break;
         default: break;
     }
-    ThemeCreateStatusBar(parent, title);
+    ThemeCreateStatusBar(parent);
 
     lv_obj_t *back = lv_button_create(parent);
     lv_obj_set_size(back, 54, 24);

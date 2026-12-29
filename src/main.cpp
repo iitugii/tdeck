@@ -5,7 +5,12 @@
 #include <TouchDrvGT911.hpp>
 #include "screen_manager.h"
 #include "theme.h"
+#include "device_status.h"
+#include "weather_service.h"
+#include "clock_service.h"
+#include "wifi_manager.h"
 #include "screens/lock_screen.h"
+#include "screens/weather_screen.h"
 
 static TFT_eSPI tft;
 static TouchDrvGT911 touch;
@@ -61,6 +66,12 @@ static void trackballRead(lv_indev_t *indev, lv_indev_data_t *data)
     }
 
     if (key != 0) {
+        if (ScreenManagerCurrent() == AppScreen::Weather && (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)) {
+            WeatherScreenMoveDay(key == LV_KEY_RIGHT ? 1 : -1);
+            data->state = LV_INDEV_STATE_RELEASED;
+            data->key = lastKey;
+            return;
+        }
         lastKey = key;
         data->state = LV_INDEV_STATE_PRESSED;
         if (ScreenManagerCurrent() == AppScreen::Lock && (key == LV_KEY_RIGHT || key == LV_KEY_ENTER))
@@ -158,6 +169,11 @@ void setup()
     tft.setRotation(1);
     tft.fillScreen(TFT_BLACK);
 
+    Serial.println("Dashboard: initializing live status");
+    ClockServiceInit();
+    DeviceStatusInit(tft.getSPIinstance());
+    WifiManagerInit();
+
     Serial.println("Dashboard: initializing touch");
     Wire.begin(18, 8);
     pinMode(16, INPUT);
@@ -171,6 +187,7 @@ void setup()
     }
 
     Serial.println("Dashboard: initializing LVGL");
+    WeatherServiceInit();
     setupLvgl();
     ScreenManagerInit();
     Serial.println("Dashboard: lock screen created");
@@ -178,6 +195,10 @@ void setup()
 
 void loop()
 {
+    WifiManagerUpdate();
+    DeviceStatusUpdate();
+    WeatherServiceUpdate();
+    ClockServiceUpdate();
     lv_timer_handler();
     delay(5);
 }

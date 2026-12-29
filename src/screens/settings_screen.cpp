@@ -1,133 +1,365 @@
 #include "settings_screen.h"
 #include "../theme.h"
 #include "../screen_manager.h"
+#include "../device_status.h"
+#include "../weather_service.h"
+#include "../wifi_manager.h"
+#include <Arduino.h>
 #include <Preferences.h>
-#include <WiFi.h>
-#include <time.h>
 
-static Preferences prefs;
-static lv_obj_t *wifiDropdown = nullptr;
+namespace {
+enum Radio { RadioWifi, RadioGps, RadioBluetooth, RadioCount };
 
-static void backEvent(lv_event_t *e) { ScreenManagerShow(AppScreen::Home); }
+struct SettingsView {
+    lv_obj_t *list = nullptr;
+    lv_obj_t *status;
+    lv_obj_t *selected;
+    lv_obj_t *scan;
+    lv_obj_t *connect;
+    lv_obj_t *selectedButton = nullptr;
+    lv_obj_t *modal = nullptr;
+    lv_obj_t *deviceStatus;
+    lv_obj_t *toggles[RadioCount];
+    lv_timer_t *timer;
+    String ssid;
+    String failedSsid;
+    String connectingSsid;
+    bool scanning = false;
+    bool connecting = false;
+    bool wifiOff = false;
+} view;
 
-static void saveWiFi(lv_event_t *e)
+lv_obj_t *button(lv_obj_t *parent, int x, int y, int width, const char *text, lv_event_cb_t event)
 {
-    lv_obj_t *password = (lv_obj_t *)lv_event_get_user_data(e);
-    const char *passText = lv_textarea_get_text(password);
-
-    char ssid[64] = {0};
-    if (wifiDropdown != nullptr)
-        lv_dropdown_get_selected_str(wifiDropdown, ssid, sizeof(ssid));
-
-    prefs.begin("tdeck", false);
-    prefs.putString("wifi_ssid", ssid);
-    prefs.putString("wifi_pass", passText);
-    prefs.end();
-    if (ssid[0] != '\0') WiFi.begin(ssid, passText);
+    lv_obj_t *object = lv_button_create(parent);
+    lv_obj_set_pos(object, x, y);
+    lv_obj_set_size(object, width, 26);
+    lv_label_set_text(lv_label_create(object), text);
+    lv_obj_center(lv_obj_get_child(object, 0));
+    lv_obj_add_event_cb(object, event, LV_EVENT_CLICKED, nullptr);
+    return object;
 }
 
-static void scanWiFi(lv_event_t *e)
+lv_obj_t *label(lv_obj_t *parent, int x, int y, int width, const char *text)
 {
-    lv_obj_t *list = (lv_obj_t *)lv_event_get_user_data(e);
-    lv_dropdown_clear_options(list);
-    int count = WiFi.scanNetworks();
-    for (int i = 0; i < count && i < 12; i++) {
-        const char *name = WiFi.SSID(i).c_str();
-        if (i == 0) lv_dropdown_set_options(list, name);
-        else lv_dropdown_add_option(list, name, LV_DROPDOWN_POS_LAST);
+    lv_obj_t *object = lv_label_create(parent);
+    lv_obj_set_pos(object, x, y);
+    lv_obj_set_size(object, width, 18);
+    lv_obj_set_style_text_color(object, TDECK_ACCENT_2, 0);
+    lv_label_set_long_mode(object, LV_LABEL_LONG_DOT);
+    lv_label_set_text(object, text);
+    return object;
+}
+
+void reportError(const char *message)
+{
+    Serial.printf("Settings: %s\n", message);
+    lv_label_set_text(view.status, message);
+}
+
+void back(lv_event_t *) { ScreenManagerShow(AppScreen::Home); }
+
+void closeDialog(lv_event_t *)
+{
+    lv_obj_delete(view.modal);
+    view.modal = nullptr;
+}
+
+void connectTo(const char *password)
+{
+    view.connecting = true;
+    view.scanning = false;
+    view.connectingSsid = view.ssid;
+    view.failedSsid = "";
+    lv_obj_remove_state(view.scan, LV_STATE_DISABLED);
+    lv_label_set_text(view.status, "Connecting...");
+    WifiManagerConnect(view.ssid.c_str(), password);
+}
+
+void submitPassword(lv_event_t *event)
+{
+    lv_obj_t *password = static_cast<lv_obj_t *>(lv_event_get_user_data(event));
+    connectTo(lv_textarea_get_text(password));
+    closeDialog(nullptr);
+}
+
+void openPassword(lv_event_t *)
+{
+    if (view.ssid.isEmpty() || view.modal != nullptr) return;
+    if (WifiManagerIsSaved(view.ssid.c_str()) && view.failedSsid != view.ssid) {
+        connectTo(nullptr);
+        return;
+    }
+    view.modal = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(view.modal);
+    lv_obj_set_pos(view.modal, 0, 28);
+    lv_obj_set_size(view.modal, 320, 212);
+    lv_obj_set_style_bg_color(view.modal, TDECK_BG, 0);
+    lv_obj_set_style_bg_opa(view.modal, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(view.modal, LV_OBJ_FLAG_SCROLLABLE);
+    label(view.modal, 8, 7, 264, view.ssid.c_str());
+    button(view.modal, 280, 3, 32, LV_SYMBOL_CLOSE, closeDialog);
+    lv_obj_t *password = lv_textarea_create(view.modal);
+    lv_obj_set_pos(password, 8, 34);
+    lv_obj_set_size(password, 218, 28);
+    lv_textarea_set_one_line(password, true);
+    lv_textarea_set_password_mode(password, true);
+    lv_textarea_set_max_length(password, 64);
+    lv_textarea_set_placeholder_text(password, "Password (blank if open)");
+    lv_obj_t *save = button(view.modal, 234, 34, 78, "Connect", submitPassword);
+    lv_obj_remove_event_cb(save, submitPassword);
+    lv_obj_add_event_cb(save, submitPassword, LV_EVENT_CLICKED, password);
+    lv_obj_t *keyboard = lv_keyboard_create(view.modal);
+    lv_obj_align(keyboard, LV_ALIGN_TOP_LEFT, 8, 86);
+    lv_obj_set_size(keyboard, 304, 120);
+    lv_keyboard_set_textarea(keyboard, password);
+    lv_group_focus_obj(password);
+}
+
+void selectNetwork(lv_event_t *event)
+{
+    lv_obj_t *selected = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    if (view.selectedButton != nullptr) lv_obj_remove_state(view.selectedButton, LV_STATE_CHECKED);
+    view.selectedButton = selected;
+    lv_obj_add_state(selected, LV_STATE_CHECKED);
+    view.ssid = lv_list_get_button_text(view.list, selected);
+    lv_label_set_text(view.selected, view.ssid.c_str());
+    lv_obj_remove_state(view.connect, LV_STATE_DISABLED);
+}
+
+void showToggles()
+{
+    const bool on[RadioCount] = {WifiManagerEnabled(), WeatherServiceGet().gpsEnabled,
+                                 DeviceStatusGet().bluetoothEnabled};
+    static const char *const names[RadioCount] = {LV_SYMBOL_WIFI " Wi-Fi", LV_SYMBOL_GPS " GPS",
+                                                   LV_SYMBOL_BLUETOOTH " Bluetooth"};
+    for (int i = 0; i < RadioCount; ++i) {
+        lv_obj_t *text = lv_obj_get_child(view.toggles[i], 0);
+        char value[32];
+        snprintf(value, sizeof(value), "%s\n%s", names[i], on[i] ? "On" : "Off");
+        if (strcmp(lv_label_get_text(text), value) == 0) continue;
+        lv_label_set_text(text, value);
+        lv_obj_set_style_bg_color(view.toggles[i], on[i] ? TDECK_ACCENT : TDECK_PANEL, 0);
+        lv_obj_set_style_text_color(view.toggles[i], on[i] ? lv_color_white() : TDECK_MUTED, 0);
     }
 }
 
-static void brightnessEvent(lv_event_t *e)
+void clearNetworks()
 {
-    lv_obj_t *slider = (lv_obj_t *)lv_event_get_target(e);
-    ThemeSetBacklight((uint8_t)lv_slider_get_value(slider));
+    view.selectedButton = nullptr;
+    view.ssid = "";
+    lv_obj_clean(view.list);
+    lv_label_set_text(view.selected, "Tap a network, then Connect");
+    lv_obj_add_state(view.connect, LV_STATE_DISABLED);
 }
 
-static void syncTime(lv_event_t *e)
+void showWifiOff()
 {
-    prefs.begin("tdeck", true);
-    String zone = prefs.getString("timezone", "America/New_York");
+    view.wifiOff = true;
+    view.scanning = view.connecting = false;
+    clearNetworks();
+    lv_obj_add_state(view.scan, LV_STATE_DISABLED);
+    lv_label_set_text(view.status, "Wi-Fi is off - see Device tab");
+}
+
+void scan(lv_event_t *)
+{
+    if (view.scanning) return;
+    if (!WifiManagerEnabled()) {
+        showWifiOff();
+        return;
+    }
+    view.wifiOff = false;
+    clearNetworks();
+    lv_label_set_text(view.status, "Scanning...");
+    lv_obj_add_state(view.scan, LV_STATE_DISABLED);
+    view.scanning = true;
+    view.connecting = false;
+    WifiManagerRequestScan();
+}
+
+void populateNetworks()
+{
+    view.scanning = false;
+    lv_obj_remove_state(view.scan, LV_STATE_DISABLED);
+    // The result limit leaves room for the password keyboard in LVGL's fixed 64 KB heap.
+    int visible = WifiManagerResultCount();
+    for (int i = 0; i < visible; ++i) {
+        const WifiNetwork &found = WifiManagerResult(i);
+        bool saved = WifiManagerIsSaved(found.ssid);
+        lv_obj_t *network = lv_list_add_button(view.list, saved ? LV_SYMBOL_OK : LV_SYMBOL_WIFI, found.ssid);
+        lv_obj_set_style_pad_ver(network, 5, 0);
+        lv_obj_set_style_bg_color(network, TDECK_PANEL, 0);
+        lv_obj_set_style_text_color(network, TDECK_ACCENT_2, 0);
+        lv_obj_set_style_bg_color(network, lv_color_hex(0x29414A), LV_STATE_CHECKED);
+        lv_obj_add_event_cb(network, selectNetwork, LV_EVENT_CLICKED, nullptr);
+        lv_obj_t *signal = lv_label_create(network);
+        lv_label_set_text_fmt(signal, saved ? "saved %d dBm" : "%d dBm", found.rssi);
+        lv_obj_set_style_text_color(signal, TDECK_MUTED, 0);
+    }
+    int count = WifiManagerFoundCount();
+    if (visible < count)
+        lv_label_set_text_fmt(view.status, "Showing %d of %d networks", visible, count);
+    else
+        lv_label_set_text_fmt(view.status, visible == 0 ? "No networks found - scan again" : "%d networks found", visible);
+}
+
+void poll(lv_timer_t *)
+{
+    showToggles();
+    if (!WifiManagerEnabled()) {
+        if (!view.wifiOff) showWifiOff();
+        return;
+    }
+    if (view.wifiOff) scan(nullptr);
+    if (view.scanning) {
+        if (WifiManagerScanState() == WifiScanState::Done) populateNetworks();
+        else if (WifiManagerScanState() == WifiScanState::Failed) {
+            view.scanning = false;
+            lv_obj_remove_state(view.scan, LV_STATE_DISABLED);
+            reportError("Scan failed - tap Scan to retry");
+        }
+    }
+    if (view.connecting) {
+        if (WifiManagerAttempt() == WifiAttempt::Connected) {
+            view.connecting = false;
+            lv_label_set_text(view.status, "Connected and saved");
+        } else if (WifiManagerAttempt() == WifiAttempt::Failed) {
+            view.connecting = false;
+            view.failedSsid = view.connectingSsid;
+            reportError("Connection failed - check password");
+        }
+    }
+}
+
+void toggleRadio(lv_event_t *event)
+{
+    switch ((intptr_t)lv_event_get_user_data(event)) {
+        case RadioWifi:
+            WifiManagerSetEnabled(!WifiManagerEnabled());
+            lv_label_set_text(view.deviceStatus, WifiManagerEnabled() ? "Wi-Fi on - finding saved networks" : "Wi-Fi off");
+            break;
+        case RadioGps: {
+            bool enable = !WeatherServiceGet().gpsEnabled;
+            WeatherServiceSetGpsEnabled(enable);
+            lv_label_set_text(view.deviceStatus, enable ? "GPS on - waiting for satellites" : "GPS off");
+            break;
+        }
+        case RadioBluetooth: {
+            bool enable = !DeviceStatusGet().bluetoothEnabled;
+            if (!DeviceStatusSetBluetooth(enable))
+                lv_label_set_text(view.deviceStatus, "Bluetooth could not be changed");
+            else lv_label_set_text(view.deviceStatus, enable ? "Bluetooth radio on (no pairing yet)" : "Bluetooth off");
+            break;
+        }
+    }
+    showToggles();
+}
+
+void destroy(lv_event_t *)
+{
+    lv_timer_delete(view.timer);
+    view.list = nullptr;
+    view.modal = nullptr;
+}
+
+void brightness(lv_event_t *event)
+{
+    ThemeSetBacklight(lv_slider_get_value(static_cast<lv_obj_t *>(lv_event_get_target(event))));
+}
+
+void syncTime(lv_event_t *event)
+{
+    char zone[40];
+    lv_dropdown_get_selected_str(static_cast<lv_obj_t *>(lv_event_get_user_data(event)), zone, sizeof(zone));
+    Preferences prefs;
+    if (!prefs.begin("tdeck", false)) {
+        Serial.println("Time: cannot open preferences");
+        lv_label_set_text(view.deviceStatus, "Cannot open time settings");
+        return;
+    }
+    bool saved = prefs.putString("timezone", zone) != 0;
     prefs.end();
-    configTzTime(zone.c_str(), "pool.ntp.org", "time.nist.gov");
+    if (!saved) {
+        Serial.println("Time: could not save timezone");
+        lv_label_set_text(view.deviceStatus, "Could not save timezone");
+        return;
+    }
+    bool configured = DeviceStatusSyncTime(zone);
+    const char *message = !configured ? "Invalid timezone" :
+        WifiManagerEnabled() ? "Time sync requested (daily on Wi-Fi)" : "Timezone saved (Wi-Fi is off)";
+    lv_label_set_text(view.deviceStatus, message);
+}
 }
 
 void SettingsScreenCreate(lv_obj_t *parent)
 {
     ThemeApplyScreen(parent);
-    ThemeCreateStatusBar(parent, "Settings");
+    ThemeCreateStatusBar(parent);
+    view = {};
+    lv_obj_t *tabs = lv_tabview_create(parent);
+    lv_obj_set_pos(tabs, 0, 28);
+    lv_obj_set_size(tabs, 320, 212);
+    lv_tabview_set_tab_bar_size(tabs, 28);
+    lv_obj_set_style_pad_left(lv_tabview_get_tab_bar(tabs), 62, 0);
+    lv_obj_set_style_bg_color(lv_tabview_get_tab_bar(tabs), TDECK_PANEL, 0);
+    lv_obj_set_style_text_color(lv_tabview_get_tab_bar(tabs), TDECK_ACCENT_2, 0);
+    lv_obj_set_style_bg_color(tabs, TDECK_BG, 0);
+    lv_obj_t *wifi = lv_tabview_add_tab(tabs, "Wi-Fi");
+    lv_obj_t *device = lv_tabview_add_tab(tabs, "Device");
+    lv_obj_set_style_pad_all(wifi, 0, 0);
+    lv_obj_set_style_pad_all(device, 0, 0);
+    lv_obj_remove_flag(wifi, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(device, LV_OBJ_FLAG_SCROLLABLE);
+    button(parent, 6, 29, 50, "Back", back);
 
-    lv_obj_t *back = lv_button_create(parent);
-    lv_obj_set_size(back, 54, 22);
-    lv_obj_set_pos(back, 6, 32);
-    lv_obj_t *bl = lv_label_create(back);
-    lv_label_set_text(bl, "Back");
-    lv_obj_center(bl);
-    lv_obj_add_event_cb(back, backEvent, LV_EVENT_CLICKED, nullptr);
+    view.status = label(wifi, 8, 8, 208, "Scanning...");
+    view.scan = button(wifi, 224, 4, 84, "Scan", scan);
+    view.list = lv_list_create(wifi);
+    lv_obj_set_pos(view.list, 8, 36);
+    lv_obj_set_size(view.list, 300, 100);
+    lv_obj_set_style_bg_color(view.list, TDECK_PANEL, 0);
+    lv_obj_set_style_pad_all(view.list, 0, 0);
+    view.selected = label(wifi, 8, 146, 208, "Tap a network, then Connect");
+    view.connect = button(wifi, 224, 140, 84, "Connect", openPassword);
+    lv_obj_add_state(view.connect, LV_STATE_DISABLED);
 
-    lv_obj_t *wifi = lv_label_create(parent);
-    lv_label_set_text(wifi, "Wi-Fi");
-    lv_obj_set_style_text_color(wifi, TDECK_ACCENT, 0);
-    lv_obj_set_pos(wifi, 12, 62);
-
-    lv_obj_t *drop = lv_dropdown_create(parent);
-    wifiDropdown = drop;
-    lv_dropdown_set_options(drop, "Scan for networks");
-    lv_obj_set_size(drop, 130, 28);
-    lv_obj_set_pos(drop, 12, 84);
-
-    lv_obj_t *scan = lv_button_create(parent);
-    lv_obj_set_size(scan, 52, 28);
-    lv_obj_set_pos(scan, 148, 84);
-    lv_obj_t *sl = lv_label_create(scan);
-    lv_label_set_text(sl, "Scan");
-    lv_obj_center(sl);
-    lv_obj_add_event_cb(scan, scanWiFi, LV_EVENT_CLICKED, drop);
-
-    lv_obj_t *pass = lv_textarea_create(parent);
-    lv_textarea_set_password_mode(pass, true);
-    lv_textarea_set_one_line(pass, true);
-    lv_textarea_set_placeholder_text(pass, "Wi-Fi password");
-    lv_obj_set_size(pass, 130, 30);
-    lv_obj_set_pos(pass, 12, 118);
-
-    lv_obj_t *save = lv_button_create(parent);
-    lv_obj_set_size(save, 52, 30);
-    lv_obj_set_pos(save, 148, 118);
-    lv_obj_t *sv = lv_label_create(save);
-    lv_label_set_text(sv, "Save");
-    lv_obj_center(sv);
-    lv_obj_add_event_cb(save, saveWiFi, LV_EVENT_CLICKED, pass);
-
-    lv_obj_t *kbd = lv_keyboard_create(parent);
-    lv_keyboard_set_textarea(kbd, pass);
-    lv_obj_set_size(kbd, 210, 82);
-    lv_obj_set_pos(kbd, 106, 158);
-
-    lv_obj_t *brightLabel = lv_label_create(parent);
-    lv_label_set_text(brightLabel, "Brightness");
-    lv_obj_set_pos(brightLabel, 12, 154);
-    lv_obj_t *bright = lv_slider_create(parent);
-    lv_obj_set_size(bright, 88, 18);
-    lv_obj_set_pos(bright, 12, 176);
-    lv_slider_set_range(bright, 1, 16);
-    lv_slider_set_value(bright, 12, LV_ANIM_OFF);
-    lv_obj_add_event_cb(bright, brightnessEvent, LV_EVENT_VALUE_CHANGED, nullptr);
-
-    lv_obj_t *sleepLabel = lv_label_create(parent);
-    lv_label_set_text(sleepLabel, "Sleep: 5 min");
-    lv_obj_set_pos(sleepLabel, 12, 198);
-
-    lv_obj_t *tz = lv_dropdown_create(parent);
-    lv_dropdown_set_options(tz, "America/New_York\nAmerica/Chicago\nAmerica/Denver\nAmerica/Los_Angeles");
-    lv_obj_set_size(tz, 150, 28);
-    lv_obj_set_pos(tz, 12, 222);
-
-    lv_obj_t *ntp = lv_button_create(parent);
-    lv_obj_set_size(ntp, 96, 28);
-    lv_obj_set_pos(ntp, 210, 222);
-    lv_obj_t *nl = lv_label_create(ntp);
-    lv_label_set_text(nl, "Sync NTP");
-    lv_obj_center(nl);
-    lv_obj_add_event_cb(ntp, syncTime, LV_EVENT_CLICKED, nullptr);
+    for (int i = 0; i < RadioCount; ++i) {
+        view.toggles[i] = button(device, 8 + i * 104, 4, 96, "", toggleRadio);
+        lv_obj_set_height(view.toggles[i], 54);
+        lv_obj_remove_event_cb(view.toggles[i], toggleRadio);
+        lv_obj_add_event_cb(view.toggles[i], toggleRadio, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_set_style_text_align(view.toggles[i], LV_TEXT_ALIGN_CENTER, 0);
+    }
+    showToggles();
+    label(device, 8, 68, 106, "Brightness");
+    lv_obj_t *slider = lv_slider_create(device);
+    lv_obj_set_pos(slider, 126, 70);
+    lv_obj_set_size(slider, 174, 14);
+    lv_slider_set_range(slider, 1, 16);
+    lv_slider_set_value(slider, 12, LV_ANIM_OFF);
+    lv_obj_add_event_cb(slider, brightness, LV_EVENT_VALUE_CHANGED, nullptr);
+    lv_obj_t *timezone = lv_dropdown_create(device);
+    lv_obj_set_pos(timezone, 8, 96);
+    lv_obj_set_size(timezone, 300, 30);
+    lv_dropdown_set_options(timezone, "America/New_York\nAmerica/Chicago\nAmerica/Denver\nAmerica/Los_Angeles");
+    Preferences prefs;
+    if (prefs.begin("tdeck", true)) {
+        String zone = prefs.isKey("timezone") ? prefs.getString("timezone") : "America/New_York";
+        prefs.end();
+        if (zone == "America/Chicago") lv_dropdown_set_selected(timezone, 1);
+        else if (zone == "America/Denver") lv_dropdown_set_selected(timezone, 2);
+        else if (zone == "America/Los_Angeles") lv_dropdown_set_selected(timezone, 3);
+    } else Serial.println("Time: cannot read saved timezone");
+    lv_obj_t *sync = button(device, 8, 132, 136, "Sync time", syncTime);
+    lv_obj_remove_event_cb(sync, syncTime);
+    lv_obj_add_event_cb(sync, syncTime, LV_EVENT_CLICKED, timezone);
+    view.deviceStatus = label(device, 8, 164, 300, "GPS clock + daily Wi-Fi time sync");
+    view.timer = lv_timer_create(poll, 250, nullptr);
+    if (view.timer == nullptr) {
+        Serial.println("FATAL: could not create Wi-Fi scan timer");
+        while (true) delay(1000);
+    }
+    lv_obj_add_event_cb(tabs, destroy, LV_EVENT_DELETE, nullptr);
+    scan(nullptr);
 }

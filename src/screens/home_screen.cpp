@@ -33,7 +33,7 @@ static void tileEvent(lv_event_t *e)
 void HomeScreenCreate(lv_obj_t *parent)
 {
     ThemeApplyScreen(parent);
-    ThemeCreateStatusBar(parent, "Main Menu");
+    ThemeCreateStatusBar(parent);
 
     for (int i = 0; i < 8; i++) {
         lv_obj_t *tile = lv_button_create(parent);

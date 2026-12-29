@@ -7,6 +7,6 @@
 #define TDECK_PANEL lv_color_hex(0x181D22)
 #define TDECK_MUTED lv_color_hex(0x6F7F86)
 
-lv_obj_t *ThemeCreateStatusBar(lv_obj_t *parent, const char *title);
+lv_obj_t *ThemeCreateStatusBar(lv_obj_t *parent);
 void ThemeApplyScreen(lv_obj_t *screen);
 void ThemeSetBacklight(uint8_t level);
