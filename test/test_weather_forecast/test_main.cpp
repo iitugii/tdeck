@@ -267,9 +267,43 @@ static void pumpGps(uint32_t duration)
     }
 }
 
+static void savedForecastShowsAfterRestart()
+{
+    char previous[512];
+    Preferences prefs;
+    TEST_ASSERT_TRUE(prefs.begin("tdeck", false));
+    size_t previousSize = prefs.isKey("last_wx") ? prefs.getBytes("last_wx", previous, sizeof(previous)) : 0;
+    prefs.end();
+
+    WeatherForecast forecast;
+    char error[96];
+    TEST_ASSERT_TRUE(WeatherParseForecast(sample, strlen(sample), forecast, error, sizeof(error)));
+    TEST_ASSERT_TRUE(WeatherServiceSaveForecast(forecast, 1.25, 2.5));
+    WeatherServiceInit();
+    delay(600);
+    WeatherServiceUpdate();
+
+    lv_tick_set_cb([]() -> uint32_t { return millis(); });
+    lv_display_t *display = lv_display_create(320, 240);
+    ScreenManagerShow(AppScreen::Weather);
+    lv_obj_t *footer = lv_obj_get_child(lv_obj_get_child(lv_screen_active(), 1), 6);
+    String text = lv_label_get_text(footer);
+    ScreenManagerShow(AppScreen::Home);
+    lv_display_delete(display);
+
+    TEST_ASSERT_TRUE(prefs.begin("tdeck", false));
+    if (previousSize > 0) prefs.putBytes("last_wx", previous, previousSize);
+    else prefs.remove("last_wx");
+    prefs.end();
+
+    TEST_ASSERT_TRUE(WeatherServiceGet().hasForecast);
+    TEST_ASSERT_FALSE(WeatherServiceGet().forecastCurrent);
+    TEST_ASSERT_FLOAT_WITHIN(0.01, 45.9, WeatherServiceGet().forecast.currentF);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text.c_str(), "Saved Tue Dec 29 17:15"), text.c_str());
+}
+
 static void gpsSleepsAndWakes()
 {
-    WeatherServiceInit();
     WeatherServiceSetGpsEnabled(true);
     uint32_t started = millis();
     while (!WeatherServiceGet().gpsReceiving && millis() - started < 40000) pumpGps(100);
@@ -438,6 +472,7 @@ void setup()
     RUN_TEST(savedNetworksPersistInRecentOrder);
     RUN_TEST(earlierSingleNetworkIsMigrated);
     RUN_TEST(reconnectsAndTogglesWifi);
+    RUN_TEST(savedForecastShowsAfterRestart);
     RUN_TEST(gpsSleepsAndWakes);
     RUN_TEST(bluetoothToggles);
     RUN_TEST(deviceTabTogglesRadios);

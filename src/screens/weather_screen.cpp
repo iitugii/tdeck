@@ -143,6 +143,8 @@ void update(lv_timer_t *)
     } else {
         lv_label_set_text(view.coordinates, status.gpsEnabled ? "Location pending - try a clear sky view" : "GPS is off");
     }
+    bool cached = status.hasForecast &&
+        (!status.forecastCurrent || status.offline || !status.gpsFixed || status.forecastAgeMinutes >= 15);
     for (size_t i = 0; i < weatherDayCount; ++i) {
         DayView &day = view.days[i];
         if (!status.hasForecast) {
@@ -163,18 +165,35 @@ void update(lv_timer_t *)
         mktime(&date);
         char dateText[24];
         strftime(dateText, sizeof(dateText), "%a %b %d", &date);
+        // A saved forecast can be from an earlier day, so only claim "today" when it is.
+        bool today = i == 0 && status.forecastToday;
         if ((int)i == selectedDay())
-            lv_label_set_text_fmt(view.heading, i == 0 ? "Today | %s" : "%s", dateText);
-        updateIcon(day, i == 0 ? status.forecast.currentCode : forecast.code);
-        lv_label_set_text(day.condition, WeatherCondition(i == 0 ? status.forecast.currentCode : forecast.code));
-        lv_label_set_text_fmt(day.temperature, i == 0 ? "%.0f F now" : "%.0f F high",
-                              i == 0 ? status.forecast.currentF : forecast.highF);
+            lv_label_set_text_fmt(view.heading, today ? "Today | %s" : "%s", dateText);
+        int code = today ? status.forecast.currentCode : forecast.code;
+        updateIcon(day, code);
+        lv_label_set_text(day.condition, WeatherCondition(code));
+        if (!today)
+            lv_label_set_text_fmt(day.temperature, "%.0f F high", forecast.highF);
+        else if (cached)
+            lv_label_set_text_fmt(day.temperature, "%.0f F at %s", status.forecast.currentF, status.forecast.asOf);
+        else
+            lv_label_set_text_fmt(day.temperature, "%.0f F now", status.forecast.currentF);
         lv_label_set_text_fmt(day.details, "H %.0f F   L %.0f F", forecast.highF, forecast.lowF);
         lv_label_set_text_fmt(day.rain, "Precip: %d%%", forecast.precipitationPercent);
         lv_label_set_text_fmt(day.wind, "Wind up to %.0f mph", forecast.windMph);
     }
-    bool cached = status.hasForecast && (status.offline || !status.gpsFixed || status.forecastAgeMinutes >= 15);
-    lv_label_set_text_fmt(view.footer, "Open-Meteo%s\n%s", cached ? " | LAST DOWNLOADED" : "", status.message);
+    if (cached) {
+        struct tm saved = {};
+        strptime(status.forecast.days[0].date, "%Y-%m-%d", &saved);
+        saved.tm_isdst = -1;
+        mktime(&saved);
+        char savedText[16];
+        strftime(savedText, sizeof(savedText), "%a %b %d", &saved);
+        lv_label_set_text_fmt(view.footer, "Saved %s %s | Open-Meteo\n%s", savedText,
+                              status.forecast.asOf, status.message);
+    } else {
+        lv_label_set_text_fmt(view.footer, "Open-Meteo\n%s", status.message);
+    }
     lv_obj_set_style_text_color(view.footer, cached || !status.hasForecast ? TDECK_MUTED : TDECK_ACCENT_2, 0);
     if (status.loading) lv_obj_add_state(view.refresh, LV_STATE_DISABLED);
     else lv_obj_remove_state(view.refresh, LV_STATE_DISABLED);

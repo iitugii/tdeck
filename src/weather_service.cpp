@@ -23,6 +23,7 @@ QueueHandle_t results = nullptr;
 bool active = false;
 bool refreshRequested = false;
 bool tried = false;
+bool fresh = false;
 uint32_t lastAttempt = 0;
 uint32_t lastSuccess = 0;
 uint32_t lastSentence = 0;
@@ -43,6 +44,11 @@ char lastError[96] = {};
 struct Request {
     double latitude;
     double longitude;
+};
+
+struct SavedForecast {
+    WeatherForecast forecast;
+    Request location;
 };
 
 struct Result {
@@ -142,6 +148,14 @@ void WeatherServiceInit()
     if (prefs.begin("tdeck", false)) {
         status.gpsEnabled = !prefs.isKey("gps_on") || prefs.getBool("gps_on");
         savedBaud = prefs.isKey("gps_baud") ? prefs.getUInt("gps_baud") : 0;
+        SavedForecast saved;
+        if (prefs.isKey("last_wx") && prefs.getBytesLength("last_wx") == sizeof(saved) &&
+            prefs.getBytes("last_wx", &saved, sizeof(saved)) == sizeof(saved)) {
+            status.forecast = saved.forecast;
+            status.hasForecast = true;
+            forecastLatitude = saved.location.latitude;
+            forecastLongitude = saved.location.longitude;
+        }
         prefs.end();
     } else {
         Serial.println("Weather: cannot read GPS settings");
@@ -205,7 +219,10 @@ void WeatherServiceUpdate()
             forecastLatitude = result.location.latitude;
             forecastLongitude = result.location.longitude;
             lastSuccess = now;
+            fresh = true;
             lastError[0] = '\0';
+            if (!WeatherServiceSaveForecast(result.forecast, result.location.latitude, result.location.longitude))
+                Serial.println("Weather: could not save the forecast");
         } else {
             strlcpy(lastError, result.error, sizeof(lastError));
         }
@@ -240,7 +257,9 @@ void WeatherServiceUpdate()
     bool moved = status.hasForecast && status.gpsFixed &&
         TinyGPSPlus::distanceBetween(status.latitude, status.longitude, forecastLatitude, forecastLongitude) >
         locationThresholdMeters;
-    if (status.hasForecast && (moved || !forecastIsToday())) status.hasForecast = false;
+    status.forecastToday = status.hasForecast && forecastIsToday();
+    if (moved || !status.forecastToday) fresh = false;
+    status.forecastCurrent = status.hasForecast && fresh;
     status.forecastAgeMinutes = (now - lastSuccess) / 60000;
     status.offline = WiFi.status() != WL_CONNECTED;
 
@@ -254,11 +273,13 @@ void WeatherServiceUpdate()
         strlcpy(status.message, "Waiting for internet time sync", sizeof(status.message));
     else if (lastError[0] != '\0')
         strlcpy(status.message, lastError, sizeof(status.message));
+    else if (!fresh)
+        strlcpy(status.message, "Open Weather or tap refresh to update", sizeof(status.message));
     else
         snprintf(status.message, sizeof(status.message), "As of %s | fetched %lu min ago",
                  status.forecast.asOf, (unsigned long)status.forecastAgeMinutes);
 
-    bool needed = refreshRequested || !status.hasForecast || now - lastSuccess >= refreshInterval;
+    bool needed = refreshRequested || !fresh || now - lastSuccess >= refreshInterval;
     bool due = !tried || now - lastAttempt >= retryInterval || (refreshRequested && lastError[0] == '\0');
     if (active && needed && due && !status.loading && !status.offline &&
         status.gpsFixed && time(nullptr) >= 1704067200) {
@@ -279,7 +300,17 @@ void WeatherServiceUpdate()
 void WeatherServiceSetActive(bool enabled)
 {
     active = enabled;
-    if (enabled && !status.hasForecast) refreshRequested = true;
+    if (enabled && !fresh) refreshRequested = true;
+}
+
+bool WeatherServiceSaveForecast(const WeatherForecast &forecast, double latitude, double longitude)
+{
+    SavedForecast saved{forecast, {latitude, longitude}};
+    Preferences prefs;
+    if (!prefs.begin("tdeck", false)) return false;
+    bool stored = prefs.putBytes("last_wx", &saved, sizeof(saved)) == sizeof(saved);
+    prefs.end();
+    return stored;
 }
 
 void WeatherServiceRefresh() { refreshRequested = true; }

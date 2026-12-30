@@ -9,6 +9,9 @@ struct WeatherStatus {
     double latitude = 0;
     double longitude = 0;
     bool hasForecast = false;
+    // False for a forecast restored after a reset, from another day, or from another location.
+    bool forecastCurrent = false;
+    bool forecastToday = false;
     bool loading = false;
     bool offline = false;
     uint32_t forecastAgeMinutes = 0;
@@ -20,6 +23,7 @@ void WeatherServiceInit();
 void WeatherServiceUpdate();
 void WeatherServiceSetActive(bool active);
 void WeatherServiceRefresh();
+bool WeatherServiceSaveForecast(const WeatherForecast &forecast, double latitude, double longitude);
 void WeatherServiceSetGpsEnabled(bool enabled);
 uint32_t WeatherServiceGpsByteCount();
 const WeatherStatus &WeatherServiceGet();
