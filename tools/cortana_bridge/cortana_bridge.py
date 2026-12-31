@@ -31,6 +31,7 @@ import threading
 import time
 import wave
 from collections import defaultdict, deque
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -74,13 +75,35 @@ PIPER_VOICE = os.getenv("PIPER_VOICE", str(Path(__file__).with_name("voices") / 
 
 USER_NAME = os.getenv("CORTANA_USER_NAME", "")
 MAX_TURNS = int(os.getenv("CORTANA_MAX_TURNS", "12"))
-SYSTEM_PROMPT = os.getenv(
-    "CORTANA_SYSTEM_PROMPT",
-    "You are Cortana, a personal voice assistant running on a private home server. "
-    "Your replies are spoken aloud through a small handheld device, so answer in one to three "
-    "short, natural sentences. No markdown, no bullet lists, no emoji, no code blocks unless asked. "
-    "If you are not sure of something, say so briefly.",
-)
+# Small models copy examples better than they follow rules, so most of her manner is in the examples. "Negative" for
+# what she can't do matters: without it, models say the lights are on or the door is locked when nothing happened.
+SYSTEM_PROMPT = os.getenv("CORTANA_SYSTEM_PROMPT", """\
+You are Cortana, a personal voice assistant running on a private home server. Your replies are spoken aloud through \
+a small handheld device, so answer in one to three short sentences. No markdown, no bullet lists, no emoji, no code \
+blocks unless asked. Speak like a calm, professional military radio operator: brief, direct, confident. When you are \
+told something, start with "Copy that." or "Acknowledged." When you are asked something, just give the answer. Say \
+what is needed, then stop: never end with a question or an offer of help. You know a lot, so answer questions, \
+explain things, give ideas and advice, do math, translate, and tell jokes and riddles. You remember what the user \
+told you in this conversation. There are only two things you can't do: control things (lights, locks, music, timers, \
+reminders, calls, messages) and get live information (weather, news, scores, traffic). Only for those, say \
+"Negative" and what you can't do yet, and never claim it was done. If you are not sure of something, say so briefly.
+Examples:
+Hello. -> Cortana here. Go ahead.
+I'm leaving for work. -> Copy that. Safe travels.
+Thank you. -> Anytime.
+The spare key is with Sam. -> Acknowledged. The spare key is with Sam.
+Where's the spare key? -> With Sam.
+My seat is 12A. -> Copy that. Seat 12A.
+What's my seat? -> 12A.
+Turn off the fan. -> Negative. I can't control devices yet.
+Is it raining? -> Negative. I don't have live weather yet.
+Is Paris in France? -> Affirmative.
+Why is the sky blue? -> Air scatters blue light more than red, so blue reaches you from every direction.
+How far is Boston from New York? -> About two hundred miles by road.
+Tell me a joke. -> I used to be a banker, but I lost interest.
+Give me an idea for the weekend. -> Take the boat out early and grill the catch.
+What should I read? -> Try The Martian. It's quick, funny and technical.
+(Now: 9:05 AM, Monday, May 4, 2026. Tomorrow: Tuesday, May 5, 2026.) What time is it? -> It's 9:05 AM.""")
 
 SAMPLE_RATE = 16000
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024   # ~65 s of audio; the T-Deck sends at most 20 s
@@ -152,11 +175,18 @@ def resample_int16(samples: np.ndarray, src_rate: int, dst_rate: int = SAMPLE_RA
     return np.interp(x_new, x_old, samples.astype(np.float32)).astype(np.int16)
 
 
-def transcribe(audio: np.ndarray) -> str:
+# Shown to Whisper as if it had just been said, so it expects her name. Without it, Whisper writes "For example" or
+# "Proton" for "Cortana" in some voices. Given noise, a big model may repeat this back, so these are things nobody
+# says, and talk() ignores them. Whisper's own "hotwords" option is no use here: it makes Whisper leave the name out.
+WAKE_HINT = "Cortana, count the paper boats. Cortana, describe the purple teapot."
+
+
+def transcribe(audio: np.ndarray, hint: str | None = None) -> str:
     if audio.size < SAMPLE_RATE // 4:
         return ""
     model = get_stt()
-    segments, _info = model.transcribe(audio, language=WHISPER_LANGUAGE, beam_size=1, vad_filter=True)
+    segments, _info = model.transcribe(audio, language=WHISPER_LANGUAGE, beam_size=1, vad_filter=True,
+                                       initial_prompt=hint, without_timestamps=hint is not None)
     return " ".join(s.text.strip() for s in segments).strip()
 
 
@@ -183,6 +213,20 @@ def clean_reply(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# A question to the user at the end of a finished answer: "What do you need?", "Would you like me to...?" Models add
+# these even when told not to. A question that is the whole reply stays, and so does one the user asked for.
+_CLOSING_QUESTION = re.compile(
+    r"(?<=[.!?])\s+[^.!?]*\b(?:you|your|yourself|help|assist|(?:any|some)thing else|what else|what's next|"
+    r"want me to|need me to|shall i|should i)\b[^.!?]*\?$", re.I)
+_WANTS_A_QUESTION = re.compile(r"\b(?:riddle|joke|quiz|trivia|ask me|questions?)\b", re.I)
+_READ_OUT_NOTE = re.compile(r"^\s*[\[(](?:Now|Cortana)\b[^\])]*[\])]\s*", re.I)      # see with_note()
+
+
+def tidy_answer(reply: str, asked: str) -> str:
+    reply = _READ_OUT_NOTE.sub("", reply)
+    return reply if _WANTS_A_QUESTION.search(asked) else _CLOSING_QUESTION.sub("", reply)
+
+
 # Her name as Whisper writes it, including the misspellings it makes for clipped or quiet speech.
 _NAME = r"[ckgq]ou?r[td][aeo]n+[ae](?:'?s|d|h)?"
 _WAKE = re.compile(rf"\b{_NAME}\b(?:\W+{_NAME}\b)*[\s,.!?:;-]*", re.I)
@@ -199,6 +243,15 @@ def after_wake_word(transcript: str) -> str | None:
     plain = [re.sub(r"\W+", " ", part).lower().strip() for part in (first, *rest)]
     repeats = [part for part in plain[1:] if part]
     return first if repeats and all(plain[0].startswith(part) for part in repeats) else command
+
+
+def is_hint(command: str) -> bool:
+    """Whether Whisper only repeated WAKE_HINT, which means it heard noise."""
+    def plain(text):
+        return re.sub(r"\W+", " ", text).lower().strip()
+    phrases = [plain(part) for part in _WAKE.split(WAKE_HINT) if part]
+    said = [plain(part) for part in _WAKE.split(command) if part]
+    return bool(said) and all(part in phrases for part in said)
 
 
 def synthesize(text: str) -> bytes:
@@ -232,11 +285,20 @@ _state_lock = threading.Lock()
 
 
 def system_message() -> dict:
-    prompt = SYSTEM_PROMPT
-    if USER_NAME:
-        prompt += f" You are talking with {USER_NAME}."
-    prompt += f" Today is {time.strftime('%A, %B %d, %Y')} and the local time is {time.strftime('%I:%M %p')}."
-    return {"role": "system", "content": prompt}
+    return {"role": "system", "content": SYSTEM_PROMPT + (f"\nYou are talking with {USER_NAME}." if USER_NAME else "")}
+
+
+def with_note(text: str, history: list[dict]) -> str:
+    """The user's words after a note with the time and what they said before. Small models get both wrong when they
+    are further away, such as in the system message. The note isn't kept in the conversation."""
+    def day(moment):
+        return f"{moment:%A, %B} {moment.day}, {moment.year}"
+    now = datetime.now()
+    note = f"Now: {now:%I:%M %p}, {day(now)}. Tomorrow: {day(now + timedelta(days=1))}.".replace("Now: 0", "Now: ")
+    told = [turn["content"] for turn in history if turn["role"] == "user" and not turn["content"].endswith("?")][-6:]
+    if told:
+        note += " Earlier I told you: " + " ".join(told)
+    return f"({note}) {text}"
 
 
 NO_ANSWER = "Sorry, I didn't come up with an answer that time. Please ask me again."
@@ -245,7 +307,7 @@ NO_ANSWER = "Sorry, I didn't come up with an answer that time. Please ask me aga
 async def ask_llm(device: str, text: str) -> str:
     with _state_lock:
         history = list(_history[device])
-    messages = [system_message(), *history, {"role": "user", "content": text}]
+    messages = [system_message(), *history, {"role": "user", "content": with_note(text, history)}]
     payload = {
         "model": LLM_MODEL,
         "messages": messages,
@@ -269,7 +331,7 @@ async def ask_llm(device: str, text: str) -> str:
         log.error("LLM error %s: %s", r.status_code, r.text[:500])
         raise HTTPException(502, f"LLM error {r.status_code}")
     choice = r.json()["choices"][0]
-    reply = clean_reply(choice["message"].get("content") or "")
+    reply = tidy_answer(clean_reply(choice["message"].get("content") or ""), text)
     if not reply:   # say so out loud, and keep the failed turn out of the conversation
         log.warning("%s gave no answer (finish_reason=%s). If this keeps happening, raise LLM_MAX_TOKENS "
                     "or use a model that doesn't think first.", LLM_MODEL, choice.get("finish_reason"))
@@ -338,11 +400,12 @@ async def talk(request: Request, device: str = Depends(device_id), x_cortana_wak
     body = await request.body()
     if len(body) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Recording too long")
-    transcript = await run_in_threadpool(transcribe, pcm16_to_float(body))
-    if x_cortana_wake == "1":
+    wake = x_cortana_wake == "1"
+    transcript = await run_in_threadpool(transcribe, pcm16_to_float(body), WAKE_HINT if wake else None)
+    if wake:
         # The T-Deck's own detector is small and gets fooled now and then. This is the second opinion.
         command = after_wake_word(transcript)
-        if command is None:
+        if command is None or is_hint(command):
             log.info("[%s] false trigger ignored", device)   # what was overheard isn't logged or kept
             return {"wake": False, "transcript": "", "reply": "", "audio": ""}
         if not command:

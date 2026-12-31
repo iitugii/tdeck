@@ -11,7 +11,7 @@ def handler(req):
     return httpx.Response(200, json={"choices":[{"message":{"content":"<think>hmm</think>**Sure.** It's *sunny*."}}]})
 real = httpx.AsyncClient
 cb.httpx.AsyncClient = lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
-cb.transcribe = lambda audio: "what's the weather" if audio.size else ""
+cb.transcribe = lambda audio, hint=None: "what's the weather" if audio.size else ""
 cb.synthesize = lambda text: (np.arange(16000, dtype=np.int16)).tobytes()
 c = TestClient(cb.app)
 H={"Authorization":"Bearer test-token-1234567890","X-Cortana-Device":"tdeck-abc123"}
@@ -35,7 +35,8 @@ def test_history_and_reset():
     c.post("/v1/cortana/reset", headers=H)
     c.post("/v1/cortana/ask", json={"text":"one","speak":False}, headers=H)
     c.post("/v1/cortana/ask", json={"text":"two","speak":False}, headers=H)
-    msgs = seen["payload"]["messages"]; assert [m["content"] for m in msgs[1:]]==["one","Sure. It's sunny.","two"]
+    msgs = seen["payload"]["messages"]; assert [m["content"] for m in msgs[1:-1]]==["one","Sure. It's sunny."]
+    assert msgs[-1]["content"].endswith(" Earlier I told you: one) two")
     c.post("/v1/cortana/reset", headers=H)
     c.post("/v1/cortana/ask", json={"text":"three","speak":False}, headers=H)
     assert len(seen["payload"]["messages"])==2
@@ -86,7 +87,7 @@ def test_after_wake_word(said, command):
 
 def test_wake_word_is_checked(monkeypatch, caplog):
     W = {**H, "X-Cortana-Wake":"1"}; pcm = b"\0"*32000
-    def said(text): monkeypatch.setattr(cb, "transcribe", lambda audio: text)
+    def said(text): monkeypatch.setattr(cb, "transcribe", lambda audio, hint=None: text)
     c.post("/v1/cortana/reset", headers=H)
     with caplog.at_level("INFO"):
         said("We went to Montana last summer.")
@@ -101,6 +102,48 @@ def test_wake_word_is_checked(monkeypatch, caplog):
     assert j["transcript"]=="What's the weather?" and j["reply"] and j["audio"]
     said("We went to Montana last summer.")   # Talk button: no wake word needed
     assert c.post("/v1/cortana/talk", content=pcm, headers=H).json()["reply"]
+
+def test_hint_repeated_back_is_noise(monkeypatch):
+    W = {**H, "X-Cortana-Wake":"1"}
+    for heard, wake in ((cb.WAKE_HINT, False), ("Cortana, count the paper boats", False), ("Cortana, describe the purple teapot.", False),
+                        ("Cortana, count to three.", True)):
+        monkeypatch.setattr(cb, "transcribe", lambda audio, hint=None: heard)
+        assert c.post("/v1/cortana/talk", content=b"\0"*32000, headers=W).json().get("wake", True) is wake, heard
+
+def test_whisper_expects_her_name_only_after_the_wake_word(monkeypatch):
+    hints = []
+    monkeypatch.setattr(cb, "transcribe", lambda audio, hint=None: hints.append(hint) or "Cortana, hello")
+    for extra in ({"X-Cortana-Wake":"1"}, {}):
+        c.post("/v1/cortana/talk", content=b"\0"*32000, headers={**H, **extra})
+    assert hints == [cb.WAKE_HINT, None]
+
+@pytest.mark.parametrize("said,kept", [
+    ("All systems are green. What do you need?", "All systems are green."),
+    ("Systems nominal. How about you?", "Systems nominal."),
+    ("It's Friday. Would you like me to set a reminder?", "It's Friday."),
+    ("Copy that. Is there anything else?", "Copy that."),
+    ("How can I help?", "How can I help?"),
+    ("Why did the soldier cross the road? To get to the other side.", "Why did the soldier cross the road? To get to the other side."),
+    ("(Now: 1:46 PM, Thursday, December 31, 2026) It's 1:46 PM.", "It's 1:46 PM."),
+    ("Copy that. Safe travels.", "Copy that. Safe travels.")])
+def test_no_closing_question(said, kept):
+    assert cb.tidy_answer(said, "Hello.")==kept
+
+def test_a_riddle_keeps_its_question():
+    riddle = "Copy that. What can you hold but never touch?"
+    assert cb.tidy_answer(riddle, "Tell me a riddle.")==riddle
+
+def test_note_has_the_time_and_what_was_said(monkeypatch):
+    class Clock(cb.datetime):
+        @classmethod
+        def now(cls): return cls(2026, 12, 31, 13, 6)
+    monkeypatch.setattr(cb, "datetime", Clock)
+    history = [{"role":"user","content":"My truck is on level three."}, {"role":"assistant","content":"Copy that."},
+               {"role":"user","content":"What time is it?"}, {"role":"assistant","content":"It's 1:05 PM."}]
+    assert cb.with_note("Where did I park?", history) == (
+        "(Now: 1:06 PM, Thursday, December 31, 2026. Tomorrow: Friday, January 1, 2027. "
+        "Earlier I told you: My truck is on level three.) Where did I park?")
+    assert cb.with_note("Hi.", []) == "(Now: 1:06 PM, Thursday, December 31, 2026. Tomorrow: Friday, January 1, 2027.) Hi."
 
 def test_empty_and_big():
     assert c.post("/v1/cortana/talk", content=b"", headers=H).json()["reply"]==""

@@ -66,7 +66,7 @@ pio run -t upload
 - Builds with keys land in `dist-private/`. Don't share or commit those files. The ones in `dist/` have no keys, and don't include Cortana yet.
 - `main` doesn't have these ignore rules until this branch is merged. Until then, don't run `git add .` or `git add -A` on `main` in a folder that holds your keys.
 
-The whole firmware compiles and links with Espressif's toolchain for core 2.0.17. It hasn't run on a T-Deck yet, so the first on-device run is the real test. If the mic is too quiet, raise `CORTANA_MIC_GAIN_SHIFT`; if the speaker is too loud, lower `CORTANA_SPEAKER_VOLUME`.
+It first ran on a real T-Deck on Dec 31, 2026, against a bridge on a laptop. If the mic is too quiet, raise `CORTANA_MIC_GAIN_SHIFT`; if the speaker is too loud, lower `CORTANA_SPEAKER_VOLUME`.
 
 ### Hands-free: "Cortana, ..."
 
@@ -82,25 +82,61 @@ How it works:
 2. It then sends the last 1.5 seconds plus the rest of the sentence to the bridge, over the same link as Talk.
 3. The bridge transcribes it with Whisper and checks that "Cortana" is really in there. If not, nothing happens, and what was overheard isn't logged or kept.
 
-| Tested here, with 27 synthetic voices | Result |
-|---|---|
-| T-Deck detector hears "Cortana, ..." | 51 of 54 |
-| T-Deck detector fooled by ordinary talk | 3 times in 12 minutes |
-| Bridge accepts a real "Cortana" | 54 of 54 |
-| Bridge fooled by similar words (Montana, cortado, Santana...) | 0 of 27 |
+Whisper gets a hint (`WAKE_HINT`) to expect her name. Without it, both models below often wrote "For example" or "Proton" for "Cortana" in a real voice.
 
-The detector gives the same results on Espressif's ESP32-S3 emulator. It hasn't run on a real T-Deck yet, so these need checking there:
+| T-Deck detector, 27 synthetic voices | Result |
+|---|---|
+| Hears "Cortana, ..." | 51 of 54 |
+| Fooled by ordinary talk | 3 times in 12 minutes |
+
+| Bridge name check | `base.en` (laptop) | `large-v3-turbo` (GPU) |
+|---|---|---|
+| Real T-Deck recordings: 3 clips, varied in speed and noise | 45 of 45 (12 without the hint) | 8 of 9 (4 without the hint) |
+| Synthetic voices | 60 of 60 | 14 of 14 |
+| Fooled by similar words (Montana, cortado, Santana...) | 0 of 27 | 1 of 8 ("Cortina") |
+| Fooled by noise, backwards speech, Spanish or ordinary talk | 0 of 32 | 0 of 32 |
+
+Still to check on the T-Deck:
 - **CPU:** for the first few seconds the serial monitor shows `wake word uses N% of one core`. At 90% or more, Hands-free turns itself off.
 - **Battery:** the mic and processor stay on, so it drains faster.
 - **After a crash:** Hands-free turns itself off on the next start, so it can't cause a restart loop.
 
 If she misses you, lower `cortanaModelCutoff` in `lib/cortana_wake/src/cortana_model.h` a little (0.97 to 0.9). If the pop-up appears too often by mistake, raise it. A model trained on your own voice can replace this one; the README in `lib/cortana_wake/` says how.
 
-**Update the bridge too.** The name check is in `cortana_bridge.py`, so restart the bridge after you pull. An older one answers false triggers.
+**Update the bridge too.** The name check is in `cortana_bridge.py`, so restart the bridge after you pull.
+
+### How she talks
+
+Like a radio operator: "Copy that." when told something, straight answers to questions, "Negative" for what she can't do, and no closing question. It's `SYSTEM_PROMPT` in `cortana_bridge.py`; `CORTANA_SYSTEM_PROMPT` in `.env` replaces it.
+
+- She isn't connected to lights, locks, timers, messages or live information. Keep the "Negative" part of the prompt until she is: without it, `qwen3.5:4b` said "The front door is locked."
+- `with_note()` puts the time and what you told her earlier right before each question, because small models get both wrong otherwise.
+- In 63 test replies, `qwen3.5:4b` handled 58 well. Its main slip is forgetting something it was just told. The prompt hasn't been tried on the bigger models yet.
 
 ## 3. Home stack on the Windows PC
 
-Nothing is installed yet, so this is the order:
+**The quick way:** double-click `tools\cortana_bridge\Setup Cortana.bat`. It picks models for the graphics card, installs what's missing, opens the firewall to your own network, tests everything and leaves Cortana running. Run it again any time, such as after the PC's address changes. It takes the address, port and token from `cortana_secrets.h`, and never prints the token. After that, start her with `start_bridge.bat`.
+
+| Graphics memory | Model | Whisper |
+|---|---|---|
+| 22 GB or more | `gemma4:26b` | `large-v3-turbo` on the GPU |
+| 15 GB | `gemma4:12b` | `large-v3-turbo` on the GPU |
+| 11 GB | `gemma4:12b` | `base.en` on the CPU |
+| 5.5 GB | `qwen3.5:4b` | `base.en` on the CPU |
+| Less, or no NVIDIA card | `qwen3.5:2b` | `base.en` on the CPU |
+
+### Moving to another PC
+
+1. Get the project there: `git clone -b cortana https://github.com/iitugii/tdeck.git`
+2. Copy two files from the old PC to the same places, by USB stick or your own network, never through GitHub: `src\cortana\cortana_secrets.h` and `tools\cortana_bridge\.env`.
+3. Close Cortana on the old PC.
+4. Run `Setup Cortana.bat` on the new one. It keeps your token, picks models for the new card and points the T-Deck's settings at the new PC.
+5. Flash the T-Deck. Setup offers to if PlatformIO is installed there (see the README).
+
+For use away from home, also let the tunnel's subnet through the firewall (step b4 below). Setup only allows your own network.
+
+### By hand
+
 
 **a. LLM server: Ollama** (default pick). Simple Windows installer, an OpenAI-compatible API at `http://127.0.0.1:11434/v1`, and it spreads a model across both GPUs by itself once the 3090 is in. It stays bound to localhost; only the bridge is reachable from the network. LM Studio also works: set `LLM_BASE_URL=http://127.0.0.1:1234/v1`.
 1. Install from ollama.com (or `winget install Ollama.Ollama`).
