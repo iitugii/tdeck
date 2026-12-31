@@ -12,6 +12,7 @@
 #include "screens/lock_screen.h"
 #include "screens/weather_screen.h"
 #include "cortana/cortana_audio.h"
+#include "cortana/cortana_client.h"
 #include "cortana/cortana_handsfree.h"
 
 static TFT_eSPI tft;
@@ -203,6 +204,8 @@ void loop()
 {
     WifiManagerUpdate();
     DeviceStatusUpdate();
+    // Not in the middle of a conversation, where the download would compete with her voice.
+    WeatherServiceKeepFresh((CortanaHandsFreeOn() || ScreenManagerCurrent() == AppScreen::Cortana) && !CortanaClientBusy());
     WeatherServiceUpdate();
     ClockServiceUpdate();
     lv_timer_handler();

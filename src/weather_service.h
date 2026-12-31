@@ -23,6 +23,11 @@ void WeatherServiceInit();
 void WeatherServiceUpdate();
 void WeatherServiceSetActive(bool active);
 void WeatherServiceRefresh();
+// Also refresh without the Weather screen, every half hour, while this is on. Without a GPS fix it uses the last
+// place that had one, since Cortana is mostly used indoors.
+void WeatherServiceKeepFresh(bool enabled);
+// The latest forecast as JSON, or "" if there is none. Safe from any task.
+void WeatherServiceJson(char *out, size_t size);
 bool WeatherServiceSaveForecast(const WeatherForecast &forecast, double latitude, double longitude);
 void WeatherServiceSetGpsEnabled(bool enabled);
 uint32_t WeatherServiceGpsByteCount();

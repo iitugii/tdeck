@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 constexpr size_t weatherDayCount = 4;
+constexpr size_t weatherJsonSize = 448;
 
 struct WeatherDay {
     char date[11] = {};
@@ -24,3 +25,5 @@ struct WeatherForecast {
 bool WeatherParseForecast(const char *json, size_t length, WeatherForecast &forecast,
                           char *error, size_t errorSize);
 const char *WeatherCondition(int code);
+// The forecast as one line of JSON, for Cortana. Has no location in it. Returns false if it doesn't fit.
+bool WeatherToJson(const WeatherForecast &forecast, char *out, size_t size);

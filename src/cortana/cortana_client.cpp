@@ -1,6 +1,7 @@
 #include "cortana_client.h"
 #include "cortana_audio.h"
 #include "cortana_link.h"
+#include "../weather_service.h"
 #include <cortana_wake.h>
 #include <Arduino.h>
 #include <WiFi.h>
@@ -85,6 +86,14 @@ void addHeaders(HTTPClient &http)
 {
     http.addHeader("Authorization", String("Bearer ") + CORTANA_TOKEN);
     http.addHeader("X-Cortana-Device", deviceId);
+}
+
+// The dashboard's forecast, so she can answer "Do I need an umbrella?"
+void addWeather(HTTPClient &http)
+{
+    char weather[weatherJsonSize];
+    WeatherServiceJson(weather, sizeof(weather));
+    if (weather[0]) http.addHeader("X-Cortana-Weather", weather);
 }
 
 bool connectHome()
@@ -243,6 +252,7 @@ Answer sendRecording(size_t count, bool checkWakeWord)
     }
     addHeaders(http);
     http.addHeader("Content-Type", "audio/l16; rate=16000; channels=1");
+    addWeather(http);
     if (checkWakeWord) http.addHeader("X-Cortana-Wake", "1");
     int code = http.POST(reinterpret_cast<uint8_t *>(recordBuf), count * sizeof(int16_t));
     return handleAnswer(http, code, nullptr);
@@ -363,6 +373,7 @@ void doAsk(const char *text)
     http.setTimeout(65000);
     if (!http.begin(url("/v1/cortana/ask"))) { setState(CortanaState::Error, "HTTP setup failed"); return; }
     addHeaders(http);
+    addWeather(http);
     http.addHeader("Content-Type", "application/json");
     DynamicJsonDocument req(1024);
     req["text"] = text;

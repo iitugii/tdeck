@@ -99,6 +99,21 @@ bool WeatherParseForecast(const char *json, size_t length, WeatherForecast &fore
     return true;
 }
 
+bool WeatherToJson(const WeatherForecast &forecast, char *out, size_t size)
+{
+    // {"at":"2026-12-31T13:45","utc":-18000,"now":[81,"Partly cloudy"],"days":[["2026-12-31",83,70,10,12,"Rain"],...]}
+    int used = snprintf(out, size, "{\"at\":\"%sT%s\",\"utc\":%d,\"now\":[%.0f,\"%s\"],\"days\":[",
+                        forecast.days[0].date, forecast.asOf, forecast.utcOffsetSeconds,
+                        forecast.currentF, WeatherCondition(forecast.currentCode));
+    for (size_t i = 0; i < weatherDayCount && used > 0 && (size_t)used < size; ++i) {
+        const WeatherDay &day = forecast.days[i];
+        used += snprintf(out + used, size - used, "%s[\"%s\",%.0f,%.0f,%d,%.0f,\"%s\"]%s", i ? "," : "", day.date,
+                         day.highF, day.lowF, day.precipitationPercent, day.windMph, WeatherCondition(day.code),
+                         i + 1 == weatherDayCount ? "]}" : "");
+    }
+    return used > 0 && (size_t)used < size;
+}
+
 const char *WeatherCondition(int code)
 {
     switch (code) {

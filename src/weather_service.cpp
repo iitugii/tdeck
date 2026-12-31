@@ -15,12 +15,15 @@ extern const uint8_t trustedCaBundle[] asm("_binary_x509_crt_bundle_start");
 namespace {
 constexpr uint32_t refreshInterval = 15 * 60 * 1000;
 constexpr uint32_t retryInterval = 60 * 1000;
+constexpr uint32_t backgroundInterval = 30 * 60 * 1000;
+constexpr uint32_t backgroundRetryInterval = 5 * 60 * 1000;
 constexpr double locationThresholdMeters = 2000;
 TinyGPSPlus gps;
 WeatherStatus status;
 QueueHandle_t requests = nullptr;
 QueueHandle_t results = nullptr;
 bool active = false;
+bool keepFresh = false;
 bool refreshRequested = false;
 bool tried = false;
 bool fresh = false;
@@ -40,6 +43,8 @@ bool sentenceSinceEnable = false;
 double forecastLatitude = 0;
 double forecastLongitude = 0;
 char lastError[96] = {};
+char json[weatherJsonSize] = {};        // guarded by jsonLock, because Cortana reads it from her own task
+portMUX_TYPE jsonLock = portMUX_INITIALIZER_UNLOCKED;
 
 struct Request {
     double latitude;
@@ -57,6 +62,15 @@ struct Result {
     bool success = false;
     char error[96] = {};
 };
+
+void publishJson()
+{
+    static char next[weatherJsonSize];
+    if (!WeatherToJson(status.forecast, next, sizeof(next))) next[0] = '\0';
+    portENTER_CRITICAL(&jsonLock);
+    memcpy(json, next, sizeof(json));
+    portEXIT_CRITICAL(&jsonLock);
+}
 
 void fetchForecast(const Request &request, Result &result)
 {
@@ -155,6 +169,7 @@ void WeatherServiceInit()
             status.hasForecast = true;
             forecastLatitude = saved.location.latitude;
             forecastLongitude = saved.location.longitude;
+            publishJson();
         }
         prefs.end();
     } else {
@@ -221,6 +236,7 @@ void WeatherServiceUpdate()
             lastSuccess = now;
             fresh = true;
             lastError[0] = '\0';
+            publishJson();
             if (!WeatherServiceSaveForecast(result.forecast, result.location.latitude, result.location.longitude))
                 Serial.println("Weather: could not save the forecast");
         } else {
@@ -279,11 +295,17 @@ void WeatherServiceUpdate()
         snprintf(status.message, sizeof(status.message), "As of %s | fetched %lu min ago",
                  status.forecast.asOf, (unsigned long)status.forecastAgeMinutes);
 
+    bool ready = !status.loading && !status.offline && time(nullptr) >= 1704067200;
     bool needed = refreshRequested || !fresh || now - lastSuccess >= refreshInterval;
     bool due = !tried || now - lastAttempt >= retryInterval || (refreshRequested && lastError[0] == '\0');
-    if (active && needed && due && !status.loading && !status.offline &&
-        status.gpsFixed && time(nullptr) >= 1704067200) {
+    bool forScreen = active && needed && due && status.gpsFixed;
+    // With GPS off, nothing is sent out: she uses the saved forecast.
+    bool inBackground = keepFresh && status.gpsEnabled && (status.gpsFixed || status.hasForecast) &&
+        (!fresh || now - lastSuccess >= backgroundInterval) &&
+        (!tried || now - lastAttempt >= backgroundRetryInterval);
+    if (ready && (forScreen || inBackground)) {
         Request request{status.latitude, status.longitude};
+        if (!status.gpsFixed) request = {forecastLatitude, forecastLongitude};
         if (xQueueSend(requests, &request, 0) == pdTRUE) {
             status.loading = true;
             refreshRequested = false;
@@ -314,6 +336,16 @@ bool WeatherServiceSaveForecast(const WeatherForecast &forecast, double latitude
 }
 
 void WeatherServiceRefresh() { refreshRequested = true; }
+void WeatherServiceKeepFresh(bool enabled) { keepFresh = enabled; }
+
+void WeatherServiceJson(char *out, size_t size)
+{
+    if (size == 0) return;
+    portENTER_CRITICAL(&jsonLock);
+    strlcpy(out, json, size);
+    portEXIT_CRITICAL(&jsonLock);
+}
+
 uint32_t WeatherServiceGpsByteCount() { return gpsBytes; }
 
 void WeatherServiceSetGpsEnabled(bool enabled)

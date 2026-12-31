@@ -109,9 +109,18 @@ If she misses you, lower `cortanaModelCutoff` in `lib/cortana_wake/src/cortana_m
 
 Like a radio operator: "Copy that." when told something, straight answers to questions, "Negative" for what she can't do, and no closing question. It's `SYSTEM_PROMPT` in `cortana_bridge.py`; `CORTANA_SYSTEM_PROMPT` in `.env` replaces it.
 
-- She isn't connected to lights, locks, timers, messages or live information. Keep the "Negative" part of the prompt until she is: without it, `qwen3.5:4b` said "The front door is locked."
+- She isn't connected to lights, locks, timers, messages, news or scores. Keep the "Negative" part of the prompt until she is: without it, `qwen3.5:4b` said "The front door is locked."
 - `with_note()` puts the time and what you told her earlier right before each question, because small models get both wrong otherwise.
 - In 63 test replies, `qwen3.5:4b` handled 58 well. Its main slip is forgetting something it was just told. The prompt hasn't been tried on the bigger models yet.
+
+### Weather
+
+She knows what the dashboard's Weather screen knows: conditions now, and four days of highs, lows, rain and wind.
+
+- The T-Deck sends its latest forecast with each question (`X-Cortana-Weather`, about 300 bytes, no location in it). The bridge drops days that have passed, and "now" once it's 2 hours old.
+- While Hands-free is on or the Cortana screen is open, the T-Deck refreshes the forecast every half hour. Without a GPS fix, such as indoors, it uses the last place that had one. After a trip, it needs a fix before it knows the new place. With GPS off it doesn't refresh.
+- With no forecast to send, she says she doesn't have live weather.
+- On `qwen3.5:4b`, 49 of 52 weather answers were right. "Next Friday" confused it when tomorrow was Friday.
 
 ## 3. Home stack on the Windows PC
 

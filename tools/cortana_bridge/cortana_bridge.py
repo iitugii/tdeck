@@ -9,6 +9,7 @@ Endpoints
   GET  /health                       no auth, for a quick check
   POST /v1/cortana/talk              body: audio/l16 16 kHz mono  -> JSON
                                      with X-Cortana-Wake: 1, only if "Cortana" was really said
+                                     X-Cortana-Weather: the dashboard's forecast, if it has one
   POST /v1/cortana/ask               {"text": "...", "speak": true} -> JSON
   POST /v1/cortana/reset             forget this device's conversation
   GET  /v1/cortana/audio/{id}        raw PCM16 16 kHz mono reply audio
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import hmac
 import io
+import json
 import logging
 import os
 import re
@@ -31,7 +33,7 @@ import threading
 import time
 import wave
 from collections import defaultdict, deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -77,6 +79,7 @@ USER_NAME = os.getenv("CORTANA_USER_NAME", "")
 MAX_TURNS = int(os.getenv("CORTANA_MAX_TURNS", "12"))
 # Small models copy examples better than they follow rules, so most of her manner is in the examples. "Negative" for
 # what she can't do matters: without it, models say the lights are on or the door is locked when nothing happened.
+# {live} and {weather} depend on whether the T-Deck sent its forecast; see system_message().
 SYSTEM_PROMPT = os.getenv("CORTANA_SYSTEM_PROMPT", """\
 You are Cortana, a personal voice assistant running on a private home server. Your replies are spoken aloud through \
 a small handheld device, so answer in one to three short sentences. No markdown, no bullet lists, no emoji, no code \
@@ -85,7 +88,7 @@ told something, start with "Copy that." or "Acknowledged." When you are asked so
 what is needed, then stop: never end with a question or an offer of help. You know a lot, so answer questions, \
 explain things, give ideas and advice, do math, translate, and tell jokes and riddles. You remember what the user \
 told you in this conversation. There are only two things you can't do: control things (lights, locks, music, timers, \
-reminders, calls, messages) and get live information (weather, news, scores, traffic). Only for those, say \
+reminders, calls, messages) and get live {live}. Only for those, say \
 "Negative" and what you can't do yet, and never claim it was done. If you are not sure of something, say so briefly.
 Examples:
 Hello. -> Cortana here. Go ahead.
@@ -96,14 +99,23 @@ Where's the spare key? -> With Sam.
 My seat is 12A. -> Copy that. Seat 12A.
 What's my seat? -> 12A.
 Turn off the fan. -> Negative. I can't control devices yet.
-Is it raining? -> Negative. I don't have live weather yet.
+{weather}
 Is Paris in France? -> Affirmative.
 Why is the sky blue? -> Air scatters blue light more than red, so blue reaches you from every direction.
 How far is Boston from New York? -> About two hundred miles by road.
 Tell me a joke. -> I used to be a banker, but I lost interest.
 Give me an idea for the weekend. -> Take the boat out early and grill the catch.
 What should I read? -> Try The Martian. It's quick, funny and technical.
-(Now: 9:05 AM, Monday, May 4, 2026. Tomorrow: Tuesday, May 5, 2026.) What time is it? -> It's 9:05 AM.""")
+(Now: 9:05 AM, Monday, May 4, 2026. Tomorrow: Tuesday, May 5, 2026.) What time is it? -> It's 9:05 AM.{forecast}""")
+_WITHOUT_WEATHER = {"{live}": "information (weather, news, scores, traffic)", "{forecast}": "",
+                    "{weather}": "Is it raining? -> Negative. I don't have live weather yet."}
+_WITH_WEATHER = {"{live}": "news, scores or traffic",
+                 "{weather}": "Who won the game? -> Negative. I don't have live scores yet.",
+                 "{forecast}": """
+(Weather now: 58 F, overcast. Today: rain, high 61, low 50, 80% chance of rain, wind 22 mph. No forecast after \
+Thursday.) Do I need a jacket? -> Affirmative. It's 58 and overcast, with rain likely.
+(Weather now: 58 F, overcast. No forecast after Thursday.) Will it rain next week? -> I only have the forecast \
+through Thursday."""}
 
 SAMPLE_RATE = 16000
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024   # ~65 s of audio; the T-Deck sends at most 20 s
@@ -284,17 +296,56 @@ _audio: dict[str, tuple[float, bytes]] = {}
 _state_lock = threading.Lock()
 
 
-def system_message() -> dict:
-    return {"role": "system", "content": SYSTEM_PROMPT + (f"\nYou are talking with {USER_NAME}." if USER_NAME else "")}
+def weather_words(header: str) -> str:
+    """The T-Deck's forecast (see WeatherToJson in the firmware) in words, without days that have passed. "" if there
+    is none or it is too old to use."""
+    if not header or len(header) > 1000:
+        return ""
+    def words(condition):
+        if not re.fullmatch(r"[A-Za-z /]{1,40}", condition):
+            raise ValueError("not a weather condition")
+        return condition.lower()
+    try:
+        sent = json.loads(header)
+        there = timezone(timedelta(seconds=int(sent["utc"])))
+        measured = datetime.fromisoformat(sent["at"]).replace(tzinfo=there)
+        now = datetime.now(there)
+        temperature, condition = sent["now"]
+        parts = []
+        if -timedelta(minutes=30) < now - measured < timedelta(hours=2):
+            parts.append(f"Weather now: {temperature:.0f} F, {words(condition)}.")
+        last = None
+        for date, high, low, rain, wind, condition in sent["days"]:
+            day = datetime.fromisoformat(date).date()
+            ahead = (day - now.date()).days
+            if ahead < 0:
+                continue
+            name = "Today" if ahead == 0 else f"Tomorrow ({day:%A})" if ahead == 1 else f"{day:%A}"
+            parts.append(f"{name}: {words(condition)}, high {high:.0f}, low {low:.0f}, {rain:.0f}% chance of rain, "
+                         f"wind {wind:.0f} mph.")
+            last = "today" if ahead == 0 else "tomorrow" if ahead == 1 else f"{day:%A}"
+        return " ".join([*parts, f"No forecast after {last}."]) if last else ""
+    except (ValueError, TypeError, KeyError, OverflowError) as problem:
+        log.warning("Couldn't read the T-Deck's weather: %s", problem)
+        return ""
 
 
-def with_note(text: str, history: list[dict]) -> str:
-    """The user's words after a note with the time and what they said before. Small models get both wrong when they
-    are further away, such as in the system message. The note isn't kept in the conversation."""
+def system_message(weather: str = "") -> dict:
+    prompt = SYSTEM_PROMPT
+    for name, words in (_WITH_WEATHER if weather else _WITHOUT_WEATHER).items():
+        prompt = prompt.replace(name, words)
+    return {"role": "system", "content": prompt + (f"\nYou are talking with {USER_NAME}." if USER_NAME else "")}
+
+
+def with_note(text: str, history: list[dict], weather: str = "") -> str:
+    """The user's words after a note with the time, the weather and what they said before. Small models get these
+    wrong when they are further away, such as in the system message. The note isn't kept in the conversation."""
     def day(moment):
         return f"{moment:%A, %B} {moment.day}, {moment.year}"
     now = datetime.now()
     note = f"Now: {now:%I:%M %p}, {day(now)}. Tomorrow: {day(now + timedelta(days=1))}.".replace("Now: 0", "Now: ")
+    if weather:
+        note += f" {weather}"
     told = [turn["content"] for turn in history if turn["role"] == "user" and not turn["content"].endswith("?")][-6:]
     if told:
         note += " Earlier I told you: " + " ".join(told)
@@ -304,10 +355,10 @@ def with_note(text: str, history: list[dict]) -> str:
 NO_ANSWER = "Sorry, I didn't come up with an answer that time. Please ask me again."
 
 
-async def ask_llm(device: str, text: str) -> str:
+async def ask_llm(device: str, text: str, weather: str = "") -> str:
     with _state_lock:
         history = list(_history[device])
-    messages = [system_message(), *history, {"role": "user", "content": with_note(text, history)}]
+    messages = [system_message(weather), *history, {"role": "user", "content": with_note(text, history, weather)}]
     payload = {
         "model": LLM_MODEL,
         "messages": messages,
@@ -352,8 +403,8 @@ def store_audio(pcm: bytes) -> str:
     return audio_id
 
 
-async def answer(device: str, text: str, speak: bool, transcript: str | None = None) -> dict:
-    reply = await ask_llm(device, text) if text else ""
+async def answer(device: str, text: str, speak: bool, transcript: str | None = None, weather: str = "") -> dict:
+    reply = await ask_llm(device, text, weather_words(weather)) if text else ""
     result = {"transcript": transcript if transcript is not None else text, "reply": reply, "audio": ""}
     if speak and reply:
         try:
@@ -396,7 +447,8 @@ def health():
 
 
 @app.post("/v1/cortana/talk", dependencies=[Depends(require_token)])
-async def talk(request: Request, device: str = Depends(device_id), x_cortana_wake: str = Header(default="")):
+async def talk(request: Request, device: str = Depends(device_id), x_cortana_wake: str = Header(default=""),
+               x_cortana_weather: str = Header(default="")):
     body = await request.body()
     if len(body) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Recording too long")
@@ -413,12 +465,12 @@ async def talk(request: Request, device: str = Depends(device_id), x_cortana_wak
         transcript = command[0].upper() + command[1:]
     if not transcript:
         return {"transcript": "", "reply": "", "audio": ""}
-    return await answer(device, transcript, speak=True, transcript=transcript)
+    return await answer(device, transcript, speak=True, transcript=transcript, weather=x_cortana_weather)
 
 
 @app.post("/v1/cortana/ask", dependencies=[Depends(require_token)])
-async def ask(body: AskBody, device: str = Depends(device_id)):
-    return await answer(device, body.text.strip()[:2000], speak=body.speak)
+async def ask(body: AskBody, device: str = Depends(device_id), x_cortana_weather: str = Header(default="")):
+    return await answer(device, body.text.strip()[:2000], speak=body.speak, weather=x_cortana_weather)
 
 
 @app.post("/v1/cortana/reset", dependencies=[Depends(require_token)])
