@@ -1,6 +1,7 @@
 #include "cortana_client.h"
 #include "cortana_audio.h"
 #include "cortana_link.h"
+#include <cortana_wake.h>
 #include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -13,7 +14,8 @@
 #endif
 
 namespace {
-enum class Cmd : uint8_t { Listen, Ask, Reset };
+enum class Cmd : uint8_t { Listen, Ask, Reset, HandsFreeChanged };
+enum class Answer { Done, NotCortana, OnlyCortana };   // the last two only after the wake word
 struct Command { Cmd cmd; char text[256]; };
 
 QueueHandle_t queue = nullptr;
@@ -21,10 +23,20 @@ SemaphoreHandle_t lock = nullptr;
 volatile bool stopListening = false;
 volatile bool cancelled = false;
 volatile bool busy = false;
+volatile bool handsFree = false;
 CortanaSnapshot shared = {};
 
 int16_t *recordBuf = nullptr;
 constexpr size_t recordMaxSamples = (size_t)cortanaSampleRate * CORTANA_MAX_RECORD_SECONDS;
+
+// Hands-free listening. The last 1.5 s of audio is kept, so "Cortana, lights off" can be said in one go.
+constexpr size_t chunkSamples = cortanaSampleRate / 50;              // 20 ms
+constexpr size_t preRollSamples = cortanaSampleRate * 3 / 2;
+constexpr size_t wakeMaxSamples = cortanaSampleRate * 12;
+int16_t *preRoll = nullptr;
+size_t preRollPos = 0;
+size_t preRollFilled = 0;
+float roomLevel = 0.01f;                                             // background noise, 0..1
 
 String deviceId;
 
@@ -37,9 +49,20 @@ void setState(CortanaState state, const char *status)
     xSemaphoreGive(lock);
 }
 
+const char *idleStatus() { return handsFree ? "Say \"Cortana\"" : "Ready"; }
+
+void startConversation(bool wake)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    shared.conversation++;
+    shared.wake = wake;
+    xSemaphoreGive(lock);
+}
+
 void setText(const char *heard, const char *reply)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
+    shared.textConversation = shared.conversation;
     if (heard) strlcpy(shared.heard, heard, sizeof(shared.heard));
     if (reply) strlcpy(shared.reply, reply, sizeof(shared.reply));
     shared.revision++;
@@ -119,14 +142,14 @@ void playReply(const String &audioPath)
     http.end();
 }
 
-void handleAnswer(HTTPClient &http, int code, const char *typedQuestion)
+Answer handleAnswer(HTTPClient &http, int code, const char *typedQuestion)
 {
     if (code != 200) {
         char msg[64];
         snprintf(msg, sizeof(msg), code == 401 ? "Bridge rejected the token" : "Bridge error %d", code);
         setState(CortanaState::Error, msg);
         http.end();
-        return;
+        return Answer::Done;
     }
     String body = http.getString();
     http.end();
@@ -134,77 +157,205 @@ void handleAnswer(HTTPClient &http, int code, const char *typedQuestion)
     DynamicJsonDocument doc(8192);
     if (deserializeJson(doc, body)) {
         setState(CortanaState::Error, "Bad reply from bridge");
-        return;
+        return Answer::Done;
     }
+    if (!(doc["wake"] | true)) return Answer::NotCortana;
+    if (doc["only_wake"] | false) return Answer::OnlyCortana;
     const char *heard = typedQuestion ? typedQuestion : (doc["transcript"] | "");
     const char *reply = doc["reply"] | "";
     String audio = doc["audio"] | "";
     setText(heard, reply);
-    if (cancelled) { setState(CortanaState::Idle, "Ready"); return; }
+    if (cancelled) { setState(CortanaState::Idle, idleStatus()); return Answer::Done; }
     if (strlen(heard) == 0 && strlen(reply) == 0) {
         setState(CortanaState::Idle, "Didn't catch that");
-        return;
+        return Answer::Done;
     }
     playReply(audio);
-    setState(CortanaState::Idle, "Ready");
+    setState(CortanaState::Idle, idleStatus());
+    return Answer::Done;
+}
+
+float loudness(const int16_t *samples, size_t count)
+{
+    double sum = 0;
+    for (size_t i = 0; i < count; i++) sum += (double)samples[i] * samples[i];
+    return count ? sqrtf(sum / count) / 32768.0f : 0;
+}
+
+struct RecordRules {
+    size_t maxSamples;
+    float speechLevel;        // louder than this counts as speech
+    uint32_t quietMs;         // stop after this much quiet once speech was heard
+    uint32_t waitMs;          // give up if nobody speaks for this long; 0 = keep waiting
+    bool alreadySpeaking;
+};
+
+bool haveRecordBuffer()
+{
+    if (recordBuf == nullptr) recordBuf = (int16_t *)ps_malloc(recordMaxSamples * sizeof(int16_t));
+    if (recordBuf != nullptr && CortanaMicActive()) return true;
+    setState(CortanaState::Error, "Mic not ready");
+    return false;
+}
+
+// Drops ~100 ms of stale samples left in the DMA buffers.
+void dropStaleAudio()
+{
+    static int16_t scratch[512];
+    for (int i = 0; i < 4; i++) CortanaMicRead(scratch, 512, 50);
+}
+
+// Adds to the `count` samples already in recordBuf. Returns the new count, or 0 if nobody spoke in time.
+size_t record(size_t count, const RecordRules &rules)
+{
+    size_t before = count;
+    bool heardSpeech = rules.alreadySpeaking;
+    uint32_t started = millis();
+    uint32_t quietSince = started;
+    while (!stopListening && count < rules.maxSamples) {
+        size_t n = CortanaMicRead(recordBuf + count, min((size_t)512, rules.maxSamples - count), 100);
+        if (n == 0) {
+            if (!CortanaMicActive()) break;    // the mic was switched off
+            continue;
+        }
+        float rms = loudness(recordBuf + count, n);
+        setLevel(min(1.0f, rms * 8));
+        count += n;
+        if (rms > rules.speechLevel) { heardSpeech = true; quietSince = millis(); }
+        else if (heardSpeech && millis() - quietSince > rules.quietMs) break;
+        else if (!heardSpeech && rules.waitMs && millis() - started > rules.waitMs) { setLevel(0); return 0; }
+    }
+    setLevel(0);
+    // Should be close to 16 samples per ms; about 32 would mean the mic channels are wrong.
+    Serial.printf("Cortana: recorded %u samples in %u ms\n", (unsigned)(count - before), (unsigned)(millis() - started));
+    return count;
+}
+
+Answer sendRecording(size_t count, bool checkWakeWord)
+{
+    if (!connectHome()) return Answer::Done;
+    setState(CortanaState::Thinking, "Thinking...");
+    HTTPClient http;
+    http.setTimeout(65000);                    // max for HTTPClient (uint16_t ms); STT + LLM can take a while
+    if (!http.begin(url("/v1/cortana/talk"))) {
+        setState(CortanaState::Error, "HTTP setup failed");
+        return Answer::Done;
+    }
+    addHeaders(http);
+    http.addHeader("Content-Type", "audio/l16; rate=16000; channels=1");
+    if (checkWakeWord) http.addHeader("X-Cortana-Wake", "1");
+    int code = http.POST(reinterpret_cast<uint8_t *>(recordBuf), count * sizeof(int16_t));
+    return handleAnswer(http, code, nullptr);
 }
 
 void doListen()
 {
-    if (recordBuf == nullptr) recordBuf = (int16_t *)ps_malloc(recordMaxSamples * sizeof(int16_t));
-    if (recordBuf == nullptr || !CortanaMicActive()) {
-        setState(CortanaState::Error, "Mic not ready");
-        return;
-    }
+    if (!haveRecordBuffer()) return;
+    startConversation(false);
     setState(CortanaState::Listening, "Listening...");
     CortanaSpeakerBeep(880, 60);
-
-    // Drop ~100 ms of stale samples left in the DMA buffers.
-    static int16_t scratch[512];
-    for (int i = 0; i < 4; i++) CortanaMicRead(scratch, 512, 50);
-
-    size_t count = 0;
-    bool heardSpeech = false;
-    uint32_t started = millis();
-    uint32_t quietSince = started;
-    while (!stopListening && count < recordMaxSamples) {
-        size_t n = CortanaMicRead(recordBuf + count, min((size_t)512, recordMaxSamples - count), 100);
-        if (n == 0) {
-            if (!CortanaMicActive()) break;    // the screen was closed
-            continue;
-        }
-        double sum = 0;
-        for (size_t i = 0; i < n; i++) sum += (double)recordBuf[count + i] * recordBuf[count + i];
-        float rms = sqrtf(sum / n) / 32768.0f;
-        setLevel(min(1.0f, rms * 8));
-        count += n;
-        // Auto-stop after 1.5 s of quiet once speech was heard (handy for the keyboard toggle).
-        if (rms > 0.02f) { heardSpeech = true; quietSince = millis(); }
-        else if (heardSpeech && millis() - quietSince > 1500) break;
-    }
-    setLevel(0);
-    // Should be close to 16 samples per ms; about 32 would mean the mic channels are wrong.
-    Serial.printf("Cortana: recorded %u samples in %u ms\n", (unsigned)count, (unsigned)(millis() - started));
-    if (cancelled) { setState(CortanaState::Idle, "Ready"); return; }
+    dropStaleAudio();
+    // The quiet rule is handy for the keyboard toggle.
+    size_t count = record(0, {recordMaxSamples, 0.02f, 1500, 0, false});
+    if (cancelled) { setState(CortanaState::Idle, idleStatus()); return; }
     CortanaSpeakerBeep(660, 60);
     if (count < cortanaSampleRate / 4) {
         setState(CortanaState::Idle, "Too short, hold to talk");
         return;
     }
+    sendRecording(count, false);
+}
 
-    if (!connectHome()) return;
-    setState(CortanaState::Thinking, "Thinking...");
-    HTTPClient http;
-    http.setTimeout(65000);                    // max for HTTPClient (uint16_t ms); STT + LLM can take a while
-    if (!http.begin(url("/v1/cortana/talk"))) { setState(CortanaState::Error, "HTTP setup failed"); return; }
-    addHeaders(http);
-    http.addHeader("Content-Type", "audio/l16; rate=16000; channels=1");
-    int code = http.POST(reinterpret_cast<uint8_t *>(recordBuf), count * sizeof(int16_t));
-    handleAnswer(http, code, nullptr);
+// "Cortana" was just heard and is at the end of the pre-roll. Record the rest of the sentence and let
+// the bridge check, with real speech recognition, that it was her name and not something similar.
+void doWake()
+{
+    if (!haveRecordBuffer()) return;
+    startConversation(true);
+    setState(CortanaState::Listening, "Listening...");
+
+    size_t oldest = preRollFilled < preRollSamples ? 0 : preRollPos;
+    size_t tail = preRollFilled - oldest;
+    memcpy(recordBuf, preRoll + oldest, tail * sizeof(int16_t));
+    memcpy(recordBuf + tail, preRoll, oldest * sizeof(int16_t));
+    float voice = 0;
+    for (size_t i = 0; i + chunkSamples <= preRollFilled; i += chunkSamples)
+        voice = max(voice, loudness(recordBuf + i, chunkSamples));
+    // A quarter of the way from the room's noise to this voice, so it works near or far, quiet or loud.
+    float speechLevel = roomLevel + 0.25f * max(0.0f, voice - roomLevel);
+
+    size_t count = record(preRollFilled, {wakeMaxSamples, speechLevel, 1000, 0, true});
+    if (cancelled) { setState(CortanaState::Idle, idleStatus()); return; }
+    Answer answer = sendRecording(count, true);
+    if (answer == Answer::OnlyCortana && !cancelled) {
+        // Just her name: beep, then listen for the question.
+        setState(CortanaState::Listening, "Yes?");
+        CortanaSpeakerBeep(880, 60);
+        dropStaleAudio();
+        count = record(0, {wakeMaxSamples, speechLevel, 1000, 5000, false});
+        if (count > 0 && !cancelled) answer = sendRecording(count, false);
+    }
+    if (answer != Answer::Done || cancelled) setState(CortanaState::Idle, idleStatus());
+}
+
+void forgetRecentAudio()
+{
+    preRollPos = preRollFilled = 0;
+    CortanaWakeReset();
+}
+
+bool startWakeWord()
+{
+    if (preRoll == nullptr) preRoll = (int16_t *)ps_malloc(preRollSamples * sizeof(int16_t));
+    if (preRoll != nullptr && CortanaWakeInit()) {
+        forgetRecentAudio();
+        return true;
+    }
+    handsFree = false;
+    setState(CortanaState::Error, "Hands-free couldn't start");
+    return false;
+}
+
+// Checks 20 ms of audio for "Cortana". Returns true when it was heard.
+bool heardWakeWord()
+{
+    int16_t *chunk = preRoll + preRollPos;       // preRollSamples is a whole number of chunks
+    size_t n = CortanaMicRead(chunk, chunkSamples, 100);
+    if (n < chunkSamples) {
+        if (n == 0 && !CortanaMicActive()) delay(20);
+        return false;
+    }
+    preRollPos = (preRollPos + chunkSamples) % preRollSamples;
+    preRollFilled = min(preRollFilled + chunkSamples, preRollSamples);
+
+    // Falls quickly and rises slowly, so it settles on the room and not on speech.
+    float rms = loudness(chunk, chunkSamples);
+    if (rms < roomLevel) roomLevel += (rms - roomLevel) * 0.2f;
+    else roomLevel = min(roomLevel * 1.003f + 0.000001f, rms);
+
+    uint32_t started = micros();
+    bool heard = CortanaWakeFeed(chunk, chunkSamples);
+    static uint32_t spent = 0, chunks = 0, reports = 0;
+    spent += micros() - started;
+    if (++chunks < 50) return heard;
+    uint32_t percent = spent / (chunks * 200);   // of the 20 ms each chunk lasts
+    spent = chunks = 0;
+    if (reports < 5 || percent >= 90) {
+        reports++;
+        Serial.printf("Cortana: wake word uses %u%% of one core\n", (unsigned)percent);
+    }
+    if (percent >= 90) {
+        // Falling behind would starve the rest of the system and end in a watchdog reset.
+        handsFree = false;
+        setState(CortanaState::Error, "Too slow for hands-free");
+        return false;
+    }
+    return heard;
 }
 
 void doAsk(const char *text)
 {
+    startConversation(false);
     setText(text, "");
     if (!connectHome()) return;
     setState(CortanaState::Thinking, "Thinking...");
@@ -224,6 +375,7 @@ void doAsk(const char *text)
 
 void doReset()
 {
+    startConversation(false);
     setText("", "");
     if (!connectHome()) return;
     HTTPClient http;
@@ -238,16 +390,33 @@ void doReset()
 void worker(void *)
 {
     Command c;
+    bool wakeRunning = false;
     while (true) {
-        if (xQueueReceive(queue, &c, portMAX_DELAY) != pdTRUE) continue;
+        bool listen = handsFree && CortanaMicActive();
+        if (listen && !wakeRunning) listen = wakeRunning = startWakeWord();
+        if (!listen) wakeRunning = false;
+        bool woken = false;
+        if (xQueueReceive(queue, &c, listen ? 0 : portMAX_DELAY) == pdTRUE) {
+            if (c.cmd == Cmd::HandsFreeChanged) {
+                setState(CortanaState::Idle, idleStatus());
+                continue;                        // the next round starts or stops listening
+            }
+        } else {
+            woken = listen && heardWakeWord();
+            if (!woken) continue;
+            stopListening = false;
+        }
         busy = true;
         cancelled = false;
-        switch (c.cmd) {
-            case Cmd::Listen: doListen(); break;
-            case Cmd::Ask: doAsk(c.text); break;
-            case Cmd::Reset: doReset(); break;
-        }
+        if (woken) doWake();
+        else if (c.cmd == Cmd::Listen) doListen();
+        else if (c.cmd == Cmd::Ask) doAsk(c.text);
+        else if (c.cmd == Cmd::Reset) doReset();
         busy = false;
+        if (wakeRunning) {
+            dropStaleAudio();
+            forgetRecentAudio();
+        }
     }
 }
 
@@ -298,6 +467,17 @@ void CortanaClientCancel()
 }
 
 void CortanaClientResetConversation() { post(Cmd::Reset, nullptr); }
+
+void CortanaClientSetHandsFree(bool on)
+{
+    if (handsFree == on || queue == nullptr) return;
+    handsFree = on;
+    Command c = {};
+    c.cmd = Cmd::HandsFreeChanged;               // wakes the worker, even in the middle of something
+    xQueueSend(queue, &c, 0);
+}
+
+bool CortanaClientHandsFree() { return handsFree; }
 
 void CortanaClientSnapshot(CortanaSnapshot &out)
 {

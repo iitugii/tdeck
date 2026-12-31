@@ -1,6 +1,6 @@
 # Cortana on the T-Deck Plus: build plan
 
-A push-to-talk assistant on the T-Deck Plus that talks to a local LLM on the home PC (VENGEANCE).
+An assistant on the T-Deck Plus that talks to a local LLM on the home PC (VENGEANCE). Hold Talk, type, or turn on **Hands-free** and say "Cortana".
 It works over home Wi-Fi, and over a phone hotspot or hotel Wi-Fi through a WireGuard tunnel home.
 Cellular (T-Deck Max or similar) can come later without changing the protocol.
 
@@ -25,7 +25,7 @@ T-Deck Plus                                   Home PC (Windows 11)
 | Keyboard | ESP32-C3 at I2C 0x55. It reports key presses only, no releases |
 
 Quirks that shape the design:
-- **Mic on means no trackball click.** LilyGO: "If microphone is enabled, the middle trackball button (GPIO0) is not available." So the mic only runs while the Cortana screen is open, and `main.cpp` skips GPIO0 then. Leaving the screen frees it again.
+- **Mic on means no trackball click.** LilyGO: "If microphone is enabled, the middle trackball button (GPIO0) is not available." So the mic only runs while the Cortana screen is open or Hands-free is on, and `main.cpp` skips GPIO0 then. Enter does the same job as the click.
 - **No hold-to-talk on the keyboard**, because it never reports a release. Push-to-talk is the on-screen **Talk** button (press and hold, let go to send). On the keyboard, **Enter on an empty line** starts listening and Enter again stops it. Recording also stops after 1.5 s of quiet once you've spoken, or at 20 s.
 - **Typing works too:** type a question and press Enter. The keyboard sends CR (13) for Enter and LVGL expects LF (10), so `main.cpp` translates it. Enter now also presses the selected item on every other screen, like the trackball click.
 - Your platform pin (espressif32 6.12.0) is Arduino core 2.0.17, which still has the legacy I2S driver that LilyGO's examples use, so the code uses that.
@@ -40,7 +40,9 @@ New files on this branch:
 | `src/cortana/cortana_link.*` | Reaches the bridge: direct on home Wi-Fi, WireGuard tunnel otherwise |
 | `src/cortana/cortana_client.*` | Worker task on core 0: record, upload, parse reply, stream audio. UI never blocks |
 | `src/cortana/cortana_secrets.example.h` | Copy to `cortana_secrets.h` (git-ignored) and fill in |
-| `src/screens/cortana_screen.*` | LVGL screen: Back, New (forget conversation), chat panel, mic level bar, text box, Talk button |
+| `src/cortana/cortana_handsfree.*` | The Hands-free switch, the dot by the clock, and the pop-up on other screens |
+| `src/screens/cortana_screen.*` | LVGL screen: Back, New (forget conversation), Hands-free, chat panel, mic level bar, text box, Talk button |
+| `lib/cortana_wake/` | Hears "Cortana" on the device. See its README for sources and licenses |
 | `lib/es7210/` | LilyGO's ES7210 driver (Espressif MIT license), unchanged |
 
 Edits to existing files:
@@ -65,6 +67,36 @@ pio run -t upload
 - `main` doesn't have these ignore rules until this branch is merged. Until then, don't run `git add .` or `git add -A` on `main` in a folder that holds your keys.
 
 The whole firmware compiles and links with Espressif's toolchain for core 2.0.17. It hasn't run on a T-Deck yet, so the first on-device run is the real test. If the mic is too quiet, raise `CORTANA_MIC_GAIN_SHIFT`; if the speaker is too loud, lower `CORTANA_SPEAKER_VOLUME`.
+
+### Hands-free: "Cortana, ..."
+
+Turn it on with the **Hands-free** button on the Cortana screen. It's off by default, and the T-Deck remembers it.
+
+- It works on every screen, including the lock screen. A small dot by the clock means the mic is on.
+- Say it in one go ("Cortana, turn off the lights"), or say "Cortana", wait for the beep, and ask.
+- She stops recording after 1 second of quiet, or 12 seconds. Tap the pop-up to stop her.
+- She doesn't listen for her name while she's talking, or for about a second after.
+
+How it works:
+1. The T-Deck checks its own mic for "Cortana" 50 times a second. No audio leaves it until it hears the name.
+2. It then sends the last 1.5 seconds plus the rest of the sentence to the bridge, over the same link as Talk.
+3. The bridge transcribes it with Whisper and checks that "Cortana" is really in there. If not, nothing happens, and what was overheard isn't logged or kept.
+
+| Tested here, with 27 synthetic voices | Result |
+|---|---|
+| T-Deck detector hears "Cortana, ..." | 51 of 54 |
+| T-Deck detector fooled by ordinary talk | 3 times in 12 minutes |
+| Bridge accepts a real "Cortana" | 54 of 54 |
+| Bridge fooled by similar words (Montana, cortado, Santana...) | 0 of 27 |
+
+The detector gives the same results on Espressif's ESP32-S3 emulator. It hasn't run on a real T-Deck yet, so these need checking there:
+- **CPU:** for the first few seconds the serial monitor shows `wake word uses N% of one core`. At 90% or more, Hands-free turns itself off.
+- **Battery:** the mic and processor stay on, so it drains faster.
+- **After a crash:** Hands-free turns itself off on the next start, so it can't cause a restart loop.
+
+If she misses you, lower `cortanaModelCutoff` in `lib/cortana_wake/src/cortana_model.h` a little (0.97 to 0.9). If the pop-up appears too often by mistake, raise it. A model trained on your own voice can replace this one; the README in `lib/cortana_wake/` says how.
+
+**Update the bridge too.** The name check is in `cortana_bridge.py`, so restart the bridge after you pull. An older one answers false triggers.
 
 ## 3. Home stack on the Windows PC
 
@@ -124,9 +156,10 @@ On the device the link logic is: try the PC directly (home Wi-Fi); if no answer,
 2. PC: start the bridge; `/health` shows the model.
 3. T-Deck on home Wi-Fi: open Cortana, type "hello", press Enter. You should see and hear a reply (status shows "Home Wi-Fi").
 4. Hold Talk, wait for the beep, and speak. Keep holding and talking once to check the mic: it should cut off at about 20 seconds, and the serial monitor should show about 16 samples per ms. If it cuts off at 10 seconds, the mic channels are wrong.
-5. Phone hotspot: same test; status shows "Tunnel".
+5. Turn on Hands-free, go to the home screen, and say "Cortana, what time is it?"
+6. Phone hotspot: same tests; status shows "Tunnel".
 
 ## 6. Later
 
 - Cellular: the T-Deck Max or a 4G board gives the ESP32 a network connection through `esp_modem`; the bridge and tunnel stay the same.
-- Wake word, streaming replies (start speaking before the whole answer is ready), and tools (Home Assistant, Hydros, salon numbers) on the bridge side.
+- Streaming replies (start speaking before the whole answer is ready), and tools (Home Assistant, Hydros, salon numbers) on the bridge side.

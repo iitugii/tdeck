@@ -12,6 +12,7 @@
 #include "screens/lock_screen.h"
 #include "screens/weather_screen.h"
 #include "cortana/cortana_audio.h"
+#include "cortana/cortana_handsfree.h"
 
 static TFT_eSPI tft;
 static TouchDrvGT911 touch;
@@ -194,6 +195,7 @@ void setup()
     WeatherServiceInit();
     setupLvgl();
     ScreenManagerInit();
+    CortanaHandsFreeInit();
     Serial.println("Dashboard: lock screen created");
 }
 

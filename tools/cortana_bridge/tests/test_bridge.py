@@ -69,6 +69,39 @@ def test_server_that_refuses_reasoning_effort(monkeypatch):
     r = c.post("/v1/cortana/ask", json={"text":"hi","speak":False}, headers=H)
     assert r.status_code==200 and r.json()["reply"]=="Hello."
 
+@pytest.mark.parametrize("said, command", [
+    ("Cortana, turn off the lights.", "turn off the lights."),
+    ("Hey Cortana what's the weather?", "what's the weather?"),
+    ("so I told him no. Cortana, what time is it?", "what time is it?"),
+    ("Gortana, set a timer.", "set a timer."), ("Cortanas set a timer", "set a timer"),
+    ("Cortana turn off the lights. Cortana turn off the lights. Cortana turn off", "turn off the lights."),
+    ("Cortana, tell me about Cortana.", "tell me about Cortana."),
+    ("Cortana, who made you? Cortana, answer me.", "who made you? Cortana, answer me."),
+    ("Cortana.", ""), ("Gordana", ""), ("Cortana. Cortana. Cortana.", ""),
+    ("We went to Montana last summer.", None), ("I ordered a cortado and a pastry.", None),
+    ("The curtain is stuck.", None), ("It's in Cortina, up in the mountains.", None),
+    ("She's from Cartagena.", None), ("Santana was on the radio.", None), ("", None)])
+def test_after_wake_word(said, command):
+    assert cb.after_wake_word(said)==command
+
+def test_wake_word_is_checked(monkeypatch, caplog):
+    W = {**H, "X-Cortana-Wake":"1"}; pcm = b"\0"*32000
+    def said(text): monkeypatch.setattr(cb, "transcribe", lambda audio: text)
+    c.post("/v1/cortana/reset", headers=H)
+    with caplog.at_level("INFO"):
+        said("We went to Montana last summer.")
+        j = c.post("/v1/cortana/talk", content=pcm, headers=W).json()
+    assert j["wake"] is False and not j["reply"] and not j["transcript"]
+    assert "Montana" not in caplog.text and not cb._history["tdeck-abc123"]
+    said("Cortana.")
+    j = c.post("/v1/cortana/talk", content=pcm, headers=W).json()
+    assert j["wake"] and j["only_wake"] and not j["reply"]
+    said("Cortana, what's the weather?")
+    j = c.post("/v1/cortana/talk", content=pcm, headers=W).json()
+    assert j["transcript"]=="What's the weather?" and j["reply"] and j["audio"]
+    said("We went to Montana last summer.")   # Talk button: no wake word needed
+    assert c.post("/v1/cortana/talk", content=pcm, headers=H).json()["reply"]
+
 def test_empty_and_big():
     assert c.post("/v1/cortana/talk", content=b"", headers=H).json()["reply"]==""
     assert c.post("/v1/cortana/talk", content=b"\0"*(3*1024*1024), headers=H).status_code==413

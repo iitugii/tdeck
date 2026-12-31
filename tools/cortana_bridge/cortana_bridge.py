@@ -8,6 +8,7 @@ T-Deck --(raw 16 kHz PCM over HTTP, through WireGuard when away)--> this bridge
 Endpoints
   GET  /health                       no auth, for a quick check
   POST /v1/cortana/talk              body: audio/l16 16 kHz mono  -> JSON
+                                     with X-Cortana-Wake: 1, only if "Cortana" was really said
   POST /v1/cortana/ask               {"text": "...", "speak": true} -> JSON
   POST /v1/cortana/reset             forget this device's conversation
   GET  /v1/cortana/audio/{id}        raw PCM16 16 kHz mono reply audio
@@ -182,6 +183,24 @@ def clean_reply(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Her name as Whisper writes it, including the misspellings it makes for clipped or quiet speech.
+_NAME = r"[ckgq]ou?r[td][aeo]n+[ae](?:'?s|d|h)?"
+_WAKE = re.compile(rf"\b{_NAME}\b(?:\W+{_NAME}\b)*[\s,.!?:;-]*", re.I)
+
+
+def after_wake_word(transcript: str) -> str | None:
+    """What was said after "Cortana": "" if nothing was, None if her name isn't there."""
+    match = _WAKE.search(transcript)
+    if match is None:
+        return None
+    command = transcript[match.end():].strip()
+    # Whisper sometimes writes a short clip twice: "Cortana, lights off. Cortana, lights off. Cortana, li"
+    first, *rest = [part.strip() for part in _WAKE.split(command)]
+    plain = [re.sub(r"\W+", " ", part).lower().strip() for part in (first, *rest)]
+    repeats = [part for part in plain[1:] if part]
+    return first if repeats and all(plain[0].startswith(part) for part in repeats) else command
+
+
 def synthesize(text: str) -> bytes:
     """Returns raw PCM16 mono at 16 kHz."""
     voice = get_tts()
@@ -315,11 +334,20 @@ def health():
 
 
 @app.post("/v1/cortana/talk", dependencies=[Depends(require_token)])
-async def talk(request: Request, device: str = Depends(device_id)):
+async def talk(request: Request, device: str = Depends(device_id), x_cortana_wake: str = Header(default="")):
     body = await request.body()
     if len(body) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Recording too long")
     transcript = await run_in_threadpool(transcribe, pcm16_to_float(body))
+    if x_cortana_wake == "1":
+        # The T-Deck's own detector is small and gets fooled now and then. This is the second opinion.
+        command = after_wake_word(transcript)
+        if command is None:
+            log.info("[%s] false trigger ignored", device)   # what was overheard isn't logged or kept
+            return {"wake": False, "transcript": "", "reply": "", "audio": ""}
+        if not command:
+            return {"wake": True, "only_wake": True, "transcript": "", "reply": "", "audio": ""}
+        transcript = command[0].upper() + command[1:]
     if not transcript:
         return {"transcript": "", "reply": "", "audio": ""}
     return await answer(device, transcript, speak=True, transcript=transcript)
