@@ -15,15 +15,20 @@ constexpr i2s_port_t speakerPort = I2S_NUM_0;
 constexpr int pinMicMclk = 48, pinMicSck = 47, pinMicLrck = 21, pinMicDin = 14;
 constexpr int pinSpkBck = 7, pinSpkWs = 5, pinSpkDout = 6;
 constexpr int pinTrackballClick = 0;
+constexpr int dmaBufCount = 8, dmaBufFrames = 256;
 
 volatile bool micActive = false;
+SemaphoreHandle_t micLock = nullptr;      // held during a read, so the driver can't be removed under it
 bool speakerInstalled = false;
+size_t speakerPos = 0;                    // samples written into the current DMA buffer
 SemaphoreHandle_t speakerLock = nullptr;
 }
 
 bool CortanaMicStart()
 {
     if (micActive) return true;
+    if (micLock == nullptr) micLock = xSemaphoreCreateMutex();
+    if (micLock == nullptr) return false;
 
     // Same codec setup as LilyGO's Microphone example.
     audio_hal_codec_config_t cfg = {};
@@ -48,11 +53,13 @@ bool CortanaMicStart()
     i2s.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
     i2s.sample_rate = cortanaSampleRate;
     i2s.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
-    i2s.channel_format = I2S_CHANNEL_FMT_ALL_LEFT;
+    // Two slots per frame. LilyGO's example says ALL_LEFT, which this driver also reads as two
+    // interleaved channels, not one. CortanaMicRead mixes them down to mono.
+    i2s.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
     i2s.communication_format = I2S_COMM_FORMAT_STAND_I2S;
     i2s.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-    i2s.dma_buf_count = 8;
-    i2s.dma_buf_len = 256;
+    i2s.dma_buf_count = dmaBufCount;
+    i2s.dma_buf_len = dmaBufFrames;
     i2s.use_apll = false;
     i2s.tx_desc_auto_clear = true;
     i2s.fixed_mclk = 0;
@@ -79,8 +86,10 @@ bool CortanaMicStart()
 void CortanaMicStop()
 {
     if (!micActive) return;
-    micActive = false;
+    micActive = false;                         // no new reads start
+    xSemaphoreTake(micLock, portMAX_DELAY);    // and the one in progress finishes
     i2s_driver_uninstall(micPort);
+    xSemaphoreGive(micLock);
     es7210_adc_ctrl_state(AUDIO_HAL_CODEC_MODE_ENCODE, AUDIO_HAL_CTRL_STOP);
     // Give the trackball's centre button back to the dashboard.
     pinMode(pinTrackballClick, INPUT_PULLUP);
@@ -92,9 +101,20 @@ bool CortanaMicActive() { return micActive; }
 size_t CortanaMicRead(int16_t *dest, size_t maxSamples, uint32_t timeoutMs)
 {
     if (!micActive) return 0;
-    size_t bytes = 0;
-    i2s_read(micPort, dest, maxSamples * sizeof(int16_t), &bytes, pdMS_TO_TICKS(timeoutMs));
-    size_t count = bytes / sizeof(int16_t);
+    xSemaphoreTake(micLock, portMAX_DELAY);
+    static int16_t frames[2 * dmaBufFrames];   // left, right, left, right...
+    size_t count = 0;
+    while (micActive && count < maxSamples) {
+        size_t want = maxSamples - count;
+        if (want > dmaBufFrames) want = dmaBufFrames;
+        size_t bytes = 0;
+        i2s_read(micPort, frames, want * 2 * sizeof(int16_t), &bytes, pdMS_TO_TICKS(timeoutMs));
+        size_t got = bytes / (2 * sizeof(int16_t));
+        for (size_t i = 0; i < got; i++) dest[count + i] = (int16_t)(((int32_t)frames[2 * i] + frames[2 * i + 1]) / 2);
+        count += got;
+        if (got < want) break;                 // timed out
+    }
+    xSemaphoreGive(micLock);
 #if CORTANA_MIC_GAIN_SHIFT > 0
     for (size_t i = 0; i < count; i++) {
         int32_t v = (int32_t)dest[i] << CORTANA_MIC_GAIN_SHIFT;
@@ -115,8 +135,8 @@ bool CortanaSpeakerStart()
     i2s.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;   // as in LilyGO's SimpleTone example
     i2s.communication_format = I2S_COMM_FORMAT_STAND_I2S;
     i2s.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-    i2s.dma_buf_count = 8;
-    i2s.dma_buf_len = 256;
+    i2s.dma_buf_count = dmaBufCount;
+    i2s.dma_buf_len = dmaBufFrames;
     i2s.tx_desc_auto_clear = true;
     if (i2s_driver_install(speakerPort, &i2s, 0, nullptr) != ESP_OK) {
         Serial.println("Cortana: speaker I2S install failed");
@@ -144,15 +164,34 @@ void CortanaSpeakerWrite(const int16_t *samples, size_t count)
         for (size_t i = 0; i < n; i++) scaled[i] = (int16_t)((int32_t)samples[i] * CORTANA_SPEAKER_VOLUME / 100);
         size_t written = 0;
         i2s_write(speakerPort, scaled, n * sizeof(int16_t), &written, portMAX_DELAY);
+        speakerPos = (speakerPos + written / sizeof(int16_t)) % dmaBufFrames;
         samples += n;
         count -= n;
     }
     xSemaphoreGive(speakerLock);
 }
 
+// Fills up the current DMA buffer. The driver would otherwise put the start of the next sound
+// in this old buffer, out of order.
+static const int16_t silence[dmaBufFrames] = {};
+static void padSpeakerBuffer()
+{
+    if (speakerPos > 0) CortanaSpeakerWrite(silence, dmaBufFrames - speakerPos);
+}
+
+void CortanaSpeakerFinish()
+{
+    // The DMA ring holds up to 128 ms that hasn't been heard yet. One full ring of silence only
+    // fits once all of it has played, so this returns right after the last real sample.
+    padSpeakerBuffer();
+    for (int i = 0; i < dmaBufCount; i++) CortanaSpeakerWrite(silence, dmaBufFrames);
+}
+
 void CortanaSpeakerStop()
 {
-    if (speakerInstalled) i2s_zero_dma_buffer(speakerPort);
+    if (!speakerInstalled) return;
+    padSpeakerBuffer();
+    i2s_zero_dma_buffer(speakerPort);
 }
 
 void CortanaSpeakerBeep(uint16_t freqHz, uint16_t ms)
@@ -167,5 +206,5 @@ void CortanaSpeakerBeep(uint16_t freqHz, uint16_t ms)
         for (; n < 160 && t < total; n++, t++) buf[n] = ((t % period) < period / 2) ? 6000 : -6000;
         CortanaSpeakerWrite(buf, n);
     }
-    CortanaSpeakerStop();
+    CortanaSpeakerFinish();
 }

@@ -57,7 +57,10 @@ PORT = int(os.getenv("CORTANA_PORT", "8765"))
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/")
 LLM_MODEL = os.getenv("LLM_MODEL", "gemma4:12b")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "300"))
+# Counts any hidden "thinking" too, so leave room for it. The prompt is what keeps replies short.
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "1024"))
+# "none" turns thinking off where the model allows it. Leave empty to use the model's default.
+LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "none").strip()
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.6"))
 
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
@@ -167,12 +170,14 @@ def wav_bytes_to_float(data: bytes) -> np.ndarray:
     return frames.astype(np.float32) / 32768.0
 
 
-_THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
+_THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S | re.I)   # \Z: cut off before it finished
+_THINK_NO_OPEN = re.compile(r"\A.*</think>", re.S | re.I)        # some templates drop the opening tag
 _MARKDOWN = re.compile(r"[*_`#>]+")
 
 
 def clean_reply(text: str) -> str:
     text = _THINK.sub("", text)
+    text = _THINK_NO_OPEN.sub("", text)
     text = _MARKDOWN.sub("", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -215,6 +220,9 @@ def system_message() -> dict:
     return {"role": "system", "content": prompt}
 
 
+NO_ANSWER = "Sorry, I didn't come up with an answer that time. Please ask me again."
+
+
 async def ask_llm(device: str, text: str) -> str:
     with _state_lock:
         history = list(_history[device])
@@ -226,17 +234,27 @@ async def ask_llm(device: str, text: str) -> str:
         "max_tokens": LLM_MAX_TOKENS,
         "stream": False,
     }
+    if LLM_REASONING_EFFORT:
+        payload["reasoning_effort"] = LLM_REASONING_EFFORT
     headers = {"Authorization": f"Bearer {LLM_API_KEY}"}
     try:
         async with httpx.AsyncClient(timeout=120) as client:
             r = await client.post(f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers)
+            if r.status_code == 400 and payload.pop("reasoning_effort", None):
+                log.warning("LLM server refused the request; retrying without reasoning_effort")
+                r = await client.post(f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers)
     except httpx.HTTPError as exc:
         log.error("LLM server unreachable at %s: %s", LLM_BASE_URL, exc)
         raise HTTPException(502, "LLM server is not running") from exc
     if r.status_code != 200:
         log.error("LLM error %s: %s", r.status_code, r.text[:500])
         raise HTTPException(502, f"LLM error {r.status_code}")
-    reply = clean_reply(r.json()["choices"][0]["message"]["content"] or "")
+    choice = r.json()["choices"][0]
+    reply = clean_reply(choice["message"].get("content") or "")
+    if not reply:   # say so out loud, and keep the failed turn out of the conversation
+        log.warning("%s gave no answer (finish_reason=%s). If this keeps happening, raise LLM_MAX_TOKENS "
+                    "or use a model that doesn't think first.", LLM_MODEL, choice.get("finish_reason"))
+        return NO_ANSWER
     with _state_lock:
         _history[device].append({"role": "user", "content": text})
         _history[device].append({"role": "assistant", "content": reply})

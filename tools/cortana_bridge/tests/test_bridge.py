@@ -40,6 +40,35 @@ def test_history_and_reset():
     c.post("/v1/cortana/ask", json={"text":"three","speak":False}, headers=H)
     assert len(seen["payload"]["messages"])==2
 
+def use_llm(monkeypatch, handler):
+    monkeypatch.setattr(cb.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+
+def llm_says(content, finish="stop"):
+    return lambda req: httpx.Response(200, json={"choices":[{"message":{"content":content},"finish_reason":finish}]})
+
+@pytest.mark.parametrize("content", ["", None, "<think>The user wants", "<think>hmm</think>"])
+def test_blank_answer_is_spoken_and_not_remembered(monkeypatch, content):
+    c.post("/v1/cortana/reset", headers=H)
+    use_llm(monkeypatch, llm_says(content, "length"))
+    j = c.post("/v1/cortana/ask", json={"text":"hi"}, headers=H).json()
+    assert j["reply"]==cb.NO_ANSWER and j["audio"]
+    assert not cb._history["tdeck-abc123"]
+
+def test_think_without_opening_tag():
+    assert cb.clean_reply("let me see</think>It's four.")=="It's four."
+
+def test_thinking_is_turned_off_with_room_to_spare():
+    c.post("/v1/cortana/ask", json={"text":"hi","speak":False}, headers=H)
+    assert seen["payload"]["reasoning_effort"]=="none" and seen["payload"]["max_tokens"]>=1024
+
+def test_server_that_refuses_reasoning_effort(monkeypatch):
+    def picky(req):
+        if "reasoning_effort" in json.loads(req.content): return httpx.Response(400, json={"error":"unknown field"})
+        return llm_says("Hello.")(req)
+    use_llm(monkeypatch, picky)
+    r = c.post("/v1/cortana/ask", json={"text":"hi","speak":False}, headers=H)
+    assert r.status_code==200 and r.json()["reply"]=="Hello."
+
 def test_empty_and_big():
     assert c.post("/v1/cortana/talk", content=b"", headers=H).json()["reply"]==""
     assert c.post("/v1/cortana/talk", content=b"\0"*(3*1024*1024), headers=H).status_code==413

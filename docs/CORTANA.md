@@ -20,14 +20,14 @@ T-Deck Plus                                   Home PC (Windows 11)
 | Part | Detail |
 |---|---|
 | Mic | Mic array into an ES7210 ADC, I2C address 0x40 on SDA 18 / SCL 8 |
-| Mic I2S (port 1) | MCLK 48, SCK 47, LRCK 21, DIN 14. 16 kHz, 16-bit, LilyGO's gain settings |
+| Mic I2S (port 1) | MCLK 48, SCK 47, LRCK 21, DIN 14. 16 kHz, 16-bit, two channels mixed down to one, LilyGO's gain settings |
 | Speaker I2S (port 0) | BCK 7, WS 5, DOUT 6. Powered through GPIO10 (main.cpp already sets it HIGH) |
 | Keyboard | ESP32-C3 at I2C 0x55. It reports key presses only, no releases |
 
 Quirks that shape the design:
 - **Mic on means no trackball click.** LilyGO: "If microphone is enabled, the middle trackball button (GPIO0) is not available." So the mic only runs while the Cortana screen is open, and `main.cpp` skips GPIO0 then. Leaving the screen frees it again.
 - **No hold-to-talk on the keyboard**, because it never reports a release. Push-to-talk is the on-screen **Talk** button (press and hold, let go to send). On the keyboard, **Enter on an empty line** starts listening and Enter again stops it. Recording also stops after 1.5 s of quiet once you've spoken, or at 20 s.
-- **Typing works too:** type a question and press Enter.
+- **Typing works too:** type a question and press Enter. The keyboard sends CR (13) for Enter and LVGL expects LF (10), so `main.cpp` translates it. Enter now also presses the selected item on every other screen, like the trackball click.
 - Your platform pin (espressif32 6.12.0) is Arduino core 2.0.17, which still has the legacy I2S driver that LilyGO's examples use, so the code uses that.
 
 ## 2. Firmware (drops into iitugii/tdeck)
@@ -42,25 +42,29 @@ New files on this branch:
 | `src/cortana/cortana_secrets.example.h` | Copy to `cortana_secrets.h` (git-ignored) and fill in |
 | `src/screens/cortana_screen.*` | LVGL screen: Back, New (forget conversation), chat panel, mic level bar, text box, Talk button |
 | `lib/es7210/` | LilyGO's ES7210 driver (Espressif MIT license), unchanged |
-| `cortana-integration.patch` | Everything above plus the small edits to your existing files, as one patch |
 
-Edits to existing files (all in the patch):
+Edits to existing files:
 - `screen_manager.h/.cpp`: new `AppScreen::Cortana` and its case.
 - `home_screen.cpp`: a **Cortana** tile (original speech-bubble icon) takes the **Brief** slot, since Brief is still a placeholder. Easy to move if you'd rather keep Brief.
-- `main.cpp`: trackball ignores GPIO0 while the mic is on.
+- `main.cpp`: trackball ignores GPIO0 while the mic is on, and the keyboard's Enter key works.
 - `platformio.ini`: adds `ciniml/WireGuard-ESP32@^0.1.5`.
-- `.gitignore`: ignores `src/cortana/cortana_secrets.h`.
+- `scripts/merge_bins.py`: a build that contains your keys goes to `dist-private/` instead of `dist/`.
+- `.gitignore`: ignores `cortana_secrets.h`, `dist-private/`, and the bridge's `.env` and `voices/`.
 
 To use it:
 ```
 cd tdeck
-git checkout -b cortana
-git apply path\to\cortana-integration.patch
+git checkout cortana
 copy src\cortana\cortana_secrets.example.h src\cortana\cortana_secrets.h   (then edit it)
 pio run -t upload
 ```
 
-Checked here: the patch applies cleanly to your repo at commit 805e6da, and every source file (yours and the new ones) compiles with the ESP32-S3 toolchain for core 2.0.17, as does the WireGuard library. I couldn't link or flash it, so the first on-device run is the real test. If the mic is too quiet, raise `CORTANA_MIC_GAIN_SHIFT`; if the speaker is too loud, lower `CORTANA_SPEAKER_VOLUME`.
+**Keep your keys off GitHub.** This repo is public, and the firmware you build has your WireGuard private key and bridge token inside it.
+- Put keys only in `cortana_secrets.h`, never in `cortana_secrets.example.h`, which git tracks.
+- Builds with keys land in `dist-private/`. Don't share or commit those files. The ones in `dist/` have no keys, and don't include Cortana yet.
+- `main` doesn't have these ignore rules until this branch is merged. Until then, don't run `git add .` or `git add -A` on `main` in a folder that holds your keys.
+
+The whole firmware compiles and links with Espressif's toolchain for core 2.0.17. It hasn't run on a T-Deck yet, so the first on-device run is the real test. If the mic is too quiet, raise `CORTANA_MIC_GAIN_SHIFT`; if the speaker is too loud, lower `CORTANA_SPEAKER_VOLUME`.
 
 ## 3. Home stack on the Windows PC
 
@@ -81,6 +85,8 @@ Model picks (sizes are Q4 downloads per whatllm.org and morphllm.com, checked De
 | ~40 GB, alternative | `qwen3.6:35b-a3b-q4_K_M` | ~24 GB | Stronger reasoning; Qwen models can "think" first, which adds delay (the bridge strips the thinking text) |
 
 Change models any time with `LLM_MODEL` in the bridge's `.env`.
+
+Models that "think" first spend `LLM_MAX_TOKENS` on that hidden text too. The bridge asks for no thinking (`LLM_REASONING_EFFORT=none`) and allows 1024 tokens. `gpt-oss` can't turn thinking off, so Ollama uses its lowest setting. If a model still runs out, Cortana says she didn't come up with an answer, and the bridge window shows why.
 
 **b. The bridge** (`tools/cortana_bridge/`): Python 3.12, FastAPI, faster-whisper `large-v3-turbo`, Piper voice `en_US-amy-medium`.
 1. Install Python 3.12 from python.org.
@@ -117,7 +123,7 @@ On the device the link logic is: try the PC directly (home Wi-Fi); if no answer,
 1. PC: `ollama run gemma4:12b "hello"` answers.
 2. PC: start the bridge; `/health` shows the model.
 3. T-Deck on home Wi-Fi: open Cortana, type "hello", press Enter. You should see and hear a reply (status shows "Home Wi-Fi").
-4. Hold Talk and speak.
+4. Hold Talk, wait for the beep, and speak. Keep holding and talking once to check the mic: it should cut off at about 20 seconds, and the serial monitor should show about 16 samples per ms. If it cuts off at 10 seconds, the mic channels are wrong.
 5. Phone hotspot: same test; status shows "Tunnel".
 
 ## 6. Later

@@ -94,7 +94,8 @@ static void keyboardRead(lv_indev_t *indev, lv_indev_data_t *data)
         if (Wire.available()) {
             uint8_t raw = Wire.read();
             if (raw != 0) {
-                lastKey = raw;
+                // The keyboard sends CR for Enter; LVGL only treats LF (LV_KEY_ENTER) as Enter.
+                lastKey = raw == '\r' ? (uint32_t)LV_KEY_ENTER : raw;
                 data->state = LV_INDEV_STATE_PRESSED;
             } else data->state = LV_INDEV_STATE_RELEASED;
         } else data->state = LV_INDEV_STATE_RELEASED;

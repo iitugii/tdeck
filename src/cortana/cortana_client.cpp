@@ -114,7 +114,8 @@ void playReply(const String &audioPath)
         carry = total & 1;
         if (carry) buf[0] = buf[total - 1];
     }
-    CortanaSpeakerStop();
+    if (cancelled) CortanaSpeakerStop();
+    else CortanaSpeakerFinish();
     http.end();
 }
 
@@ -164,10 +165,14 @@ void doListen()
 
     size_t count = 0;
     bool heardSpeech = false;
-    uint32_t quietSince = millis();
+    uint32_t started = millis();
+    uint32_t quietSince = started;
     while (!stopListening && count < recordMaxSamples) {
         size_t n = CortanaMicRead(recordBuf + count, min((size_t)512, recordMaxSamples - count), 100);
-        if (n == 0) continue;
+        if (n == 0) {
+            if (!CortanaMicActive()) break;    // the screen was closed
+            continue;
+        }
         double sum = 0;
         for (size_t i = 0; i < n; i++) sum += (double)recordBuf[count + i] * recordBuf[count + i];
         float rms = sqrtf(sum / n) / 32768.0f;
@@ -178,8 +183,10 @@ void doListen()
         else if (heardSpeech && millis() - quietSince > 1500) break;
     }
     setLevel(0);
-    CortanaSpeakerBeep(660, 60);
+    // Should be close to 16 samples per ms; about 32 would mean the mic channels are wrong.
+    Serial.printf("Cortana: recorded %u samples in %u ms\n", (unsigned)count, (unsigned)(millis() - started));
     if (cancelled) { setState(CortanaState::Idle, "Ready"); return; }
+    CortanaSpeakerBeep(660, 60);
     if (count < cortanaSampleRate / 4) {
         setState(CortanaState::Idle, "Too short, hold to talk");
         return;
