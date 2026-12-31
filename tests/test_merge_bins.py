@@ -50,6 +50,17 @@ class MergeBinsTests(unittest.TestCase):
         self.assertFalse(merged.exists())
         self.assertEqual(check_call.call_count, 2)
 
+    @patch("subprocess.check_call")
+    def test_build_with_cortana_keys_stays_out_of_dist(self, check_call):
+        secrets = self.root / "src" / "cortana" / "cortana_secrets.h"
+        secrets.parent.mkdir(parents=True)
+        secrets.write_text("#pragma once")
+        self.publish(None, None, self.env)
+        self.assertFalse((self.root / "dist").exists())
+        self.assertTrue((self.root / "dist-private" / "TDeckPersonalDashboard-app.bin").exists())
+        merged = Path(check_call.call_args.args[0][check_call.call_args.args[0].index("-o") + 1])
+        self.assertEqual(merged.parent.name, "dist-private")
+
 
 if __name__ == "__main__":
     unittest.main()

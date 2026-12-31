@@ -41,6 +41,8 @@ The second command runs on the device and replaces the dashboard, so upload the 
 
 `partitions/launcher_16mb.csv` gives the app 8 MB and reserves about 7.9 MB as `storage` (not used yet) for mesh data. `dist/TDeckPersonalDashboard-app.bin` is the app-only image for importing into Launcher later; Launcher uses its own partition table.
 
+If `src/cortana/cortana_secrets.h` exists, builds go to `dist-private/` instead, because they contain your keys. Git ignores that folder; don't share its files. See `docs/CORTANA.md`.
+
 ## Next: mesh
 
 The goal is a Mesh screen that looks and works much like Meshtastic's fancy GUI on ESP32 ([meshtastic/device-ui](https://github.com/meshtastic/device-ui)). It is still a placeholder.

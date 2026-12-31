@@ -2,4 +2,9 @@
 .venv/
 __pycache__/
 *.py[cod]
+
+# Cortana: keys, and anything built with them
 src/cortana/cortana_secrets.h
+dist-private/
+tools/cortana_bridge/.env
+tools/cortana_bridge/voices/
