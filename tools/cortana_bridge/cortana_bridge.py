@@ -1,0 +1,361 @@
+"""Cortana bridge: the home-side service the T-Deck talks to.
+
+T-Deck --(raw 16 kHz PCM over HTTP, through WireGuard when away)--> this bridge
+    1. speech-to-text with faster-whisper (GPU if it loads, CPU otherwise)
+    2. the reply from any OpenAI-compatible LLM server (Ollama by default)
+    3. text-to-speech with Piper, sent back as raw 16 kHz PCM
+
+Endpoints
+  GET  /health                       no auth, for a quick check
+  POST /v1/cortana/talk              body: audio/l16 16 kHz mono  -> JSON
+  POST /v1/cortana/ask               {"text": "...", "speak": true} -> JSON
+  POST /v1/cortana/reset             forget this device's conversation
+  GET  /v1/cortana/audio/{id}        raw PCM16 16 kHz mono reply audio
+  POST /v1/audio/transcriptions      OpenAI-style (multipart "file") -> {"text"}
+  POST /v1/audio/speech              OpenAI-style {"input": "..."} -> audio/wav
+
+Every endpoint except /health needs  Authorization: Bearer <CORTANA_TOKEN>.
+"""
+
+from __future__ import annotations
+
+import hmac
+import io
+import logging
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import wave
+from collections import defaultdict, deque
+from pathlib import Path
+
+import httpx
+import numpy as np
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+
+try:  # optional: read settings from a .env file next to this script
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).with_name(".env"))
+except ImportError:
+    pass
+
+log = logging.getLogger("cortana")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+# ---------------------------------------------------------------- settings
+TOKEN = os.getenv("CORTANA_TOKEN", "")
+HOST = os.getenv("CORTANA_HOST", "0.0.0.0")
+PORT = int(os.getenv("CORTANA_PORT", "8765"))
+
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/")
+LLM_MODEL = os.getenv("LLM_MODEL", "gemma4:12b")
+LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "300"))
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.6"))
+
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cuda")          # cuda | cpu
+WHISPER_DEVICE_INDEX = int(os.getenv("WHISPER_DEVICE_INDEX", "0"))
+WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "float16")      # cpu falls back to int8
+WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "en") or None
+
+PIPER_VOICE = os.getenv("PIPER_VOICE", str(Path(__file__).with_name("voices") / "en_US-amy-medium.onnx"))
+
+USER_NAME = os.getenv("CORTANA_USER_NAME", "")
+MAX_TURNS = int(os.getenv("CORTANA_MAX_TURNS", "12"))
+SYSTEM_PROMPT = os.getenv(
+    "CORTANA_SYSTEM_PROMPT",
+    "You are Cortana, a personal voice assistant running on a private home server. "
+    "Your replies are spoken aloud through a small handheld device, so answer in one to three "
+    "short, natural sentences. No markdown, no bullet lists, no emoji, no code blocks unless asked. "
+    "If you are not sure of something, say so briefly.",
+)
+
+SAMPLE_RATE = 16000
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024   # ~65 s of audio; the T-Deck sends at most 20 s
+AUDIO_TTL_SECONDS = 300
+
+# ------------------------------------------------------------ model loading
+_stt = None
+_tts = None
+_stt_lock = threading.Lock()
+_tts_lock = threading.Lock()
+
+
+def _add_cuda_dll_dirs() -> None:
+    """On Windows, let ctranslate2 find cuBLAS/cuDNN installed as nvidia-* pip wheels."""
+    if sys.platform != "win32":
+        return
+    for base in map(Path, sys.path):
+        nvidia = base / "nvidia"
+        if nvidia.is_dir():
+            for bin_dir in nvidia.glob("*/bin"):
+                os.add_dll_directory(str(bin_dir))
+                os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
+def get_stt():
+    global _stt
+    with _stt_lock:
+        if _stt is None:
+            from faster_whisper import WhisperModel
+
+            _add_cuda_dll_dirs()
+            try:
+                _stt = WhisperModel(WHISPER_MODEL, device=WHISPER_DEVICE,
+                                    device_index=WHISPER_DEVICE_INDEX, compute_type=WHISPER_COMPUTE)
+                log.info("Whisper %s loaded on %s:%d", WHISPER_MODEL, WHISPER_DEVICE, WHISPER_DEVICE_INDEX)
+            except Exception as exc:  # GPU libraries missing or card not supported yet
+                log.warning("Whisper on %s failed (%s); falling back to CPU int8", WHISPER_DEVICE, exc)
+                _stt = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+        return _stt
+
+
+def get_tts():
+    global _tts
+    with _tts_lock:
+        if _tts is None:
+            from piper import PiperVoice
+
+            if not Path(PIPER_VOICE).exists():
+                raise RuntimeError(f"Piper voice not found: {PIPER_VOICE}")
+            _tts = PiperVoice.load(PIPER_VOICE)
+            log.info("Piper voice loaded: %s", PIPER_VOICE)
+        return _tts
+
+
+# ------------------------------------------------------------------ helpers
+def pcm16_to_float(pcm: bytes) -> np.ndarray:
+    if len(pcm) % 2:
+        pcm = pcm[:-1]
+    return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def resample_int16(samples: np.ndarray, src_rate: int, dst_rate: int = SAMPLE_RATE) -> np.ndarray:
+    if src_rate == dst_rate or samples.size == 0:
+        return samples.astype(np.int16)
+    duration = samples.size / src_rate
+    n_out = int(round(duration * dst_rate))
+    x_old = np.linspace(0.0, duration, num=samples.size, endpoint=False)
+    x_new = np.linspace(0.0, duration, num=n_out, endpoint=False)
+    return np.interp(x_new, x_old, samples.astype(np.float32)).astype(np.int16)
+
+
+def transcribe(audio: np.ndarray) -> str:
+    if audio.size < SAMPLE_RATE // 4:
+        return ""
+    model = get_stt()
+    segments, _info = model.transcribe(audio, language=WHISPER_LANGUAGE, beam_size=1, vad_filter=True)
+    return " ".join(s.text.strip() for s in segments).strip()
+
+
+def wav_bytes_to_float(data: bytes) -> np.ndarray:
+    with wave.open(io.BytesIO(data)) as w:
+        if w.getsampwidth() != 2:
+            raise HTTPException(400, "Send 16-bit WAV")
+        frames = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+        if w.getnchannels() > 1:
+            frames = frames.reshape(-1, w.getnchannels()).mean(axis=1).astype(np.int16)
+        frames = resample_int16(frames, w.getframerate())
+    return frames.astype(np.float32) / 32768.0
+
+
+_THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
+_MARKDOWN = re.compile(r"[*_`#>]+")
+
+
+def clean_reply(text: str) -> str:
+    text = _THINK.sub("", text)
+    text = _MARKDOWN.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def synthesize(text: str) -> bytes:
+    """Returns raw PCM16 mono at 16 kHz."""
+    voice = get_tts()
+    try:  # piper-tts 1.3+: synthesize() yields AudioChunk objects
+        chunks = list(voice.synthesize(text))
+        rate = chunks[0].sample_rate if chunks else voice.config.sample_rate
+        pcm = b"".join(c.audio_int16_bytes for c in chunks)
+    except TypeError:  # piper-tts 1.2: synthesize() wants a wav file; use the raw stream instead
+        rate = voice.config.sample_rate
+        pcm = b"".join(voice.synthesize_stream_raw(text))
+    samples = np.frombuffer(pcm, dtype="<i2")
+    return resample_int16(samples, rate).tobytes()
+
+
+def pcm_to_wav(pcm: bytes, rate: int = SAMPLE_RATE) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------- conversation
+_history: dict[str, deque] = defaultdict(lambda: deque(maxlen=MAX_TURNS * 2))
+_audio: dict[str, tuple[float, bytes]] = {}
+_state_lock = threading.Lock()
+
+
+def system_message() -> dict:
+    prompt = SYSTEM_PROMPT
+    if USER_NAME:
+        prompt += f" You are talking with {USER_NAME}."
+    prompt += f" Today is {time.strftime('%A, %B %d, %Y')} and the local time is {time.strftime('%I:%M %p')}."
+    return {"role": "system", "content": prompt}
+
+
+async def ask_llm(device: str, text: str) -> str:
+    with _state_lock:
+        history = list(_history[device])
+    messages = [system_message(), *history, {"role": "user", "content": text}]
+    payload = {
+        "model": LLM_MODEL,
+        "messages": messages,
+        "temperature": LLM_TEMPERATURE,
+        "max_tokens": LLM_MAX_TOKENS,
+        "stream": False,
+    }
+    headers = {"Authorization": f"Bearer {LLM_API_KEY}"}
+    try:
+        async with httpx.AsyncClient(timeout=120) as client:
+            r = await client.post(f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers)
+    except httpx.HTTPError as exc:
+        log.error("LLM server unreachable at %s: %s", LLM_BASE_URL, exc)
+        raise HTTPException(502, "LLM server is not running") from exc
+    if r.status_code != 200:
+        log.error("LLM error %s: %s", r.status_code, r.text[:500])
+        raise HTTPException(502, f"LLM error {r.status_code}")
+    reply = clean_reply(r.json()["choices"][0]["message"]["content"] or "")
+    with _state_lock:
+        _history[device].append({"role": "user", "content": text})
+        _history[device].append({"role": "assistant", "content": reply})
+    return reply
+
+
+def store_audio(pcm: bytes) -> str:
+    now = time.time()
+    audio_id = secrets.token_urlsafe(12)
+    with _state_lock:
+        for key in [k for k, (t, _) in _audio.items() if now - t > AUDIO_TTL_SECONDS]:
+            del _audio[key]
+        _audio[audio_id] = (now, pcm)
+    return audio_id
+
+
+async def answer(device: str, text: str, speak: bool, transcript: str | None = None) -> dict:
+    reply = await ask_llm(device, text) if text else ""
+    result = {"transcript": transcript if transcript is not None else text, "reply": reply, "audio": ""}
+    if speak and reply:
+        try:
+            pcm = await run_in_threadpool(synthesize, reply)
+            result["audio"] = f"/v1/cortana/audio/{store_audio(pcm)}"
+        except Exception as exc:  # text still works if the voice is missing
+            log.error("TTS failed: %s", exc)
+    log.info("[%s] heard=%r reply=%r", device, result["transcript"], reply)
+    return result
+
+
+# ------------------------------------------------------------------ the app
+app = FastAPI(title="Cortana bridge", version="0.1")
+
+
+def require_token(authorization: str = Header(default="")) -> None:
+    expected = f"Bearer {TOKEN}"
+    if not TOKEN or not hmac.compare_digest(authorization.encode(), expected.encode()):
+        raise HTTPException(401, "Bad or missing token")
+
+
+def device_id(x_cortana_device: str = Header(default="default")) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "", x_cortana_device)[:32] or "default"
+
+
+class AskBody(BaseModel):
+    text: str
+    speak: bool = True
+
+
+class SpeechBody(BaseModel):
+    input: str
+    model: str | None = None
+    voice: str | None = None
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "llm": LLM_MODEL, "llm_url": LLM_BASE_URL, "whisper": WHISPER_MODEL}
+
+
+@app.post("/v1/cortana/talk", dependencies=[Depends(require_token)])
+async def talk(request: Request, device: str = Depends(device_id)):
+    body = await request.body()
+    if len(body) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Recording too long")
+    transcript = await run_in_threadpool(transcribe, pcm16_to_float(body))
+    if not transcript:
+        return {"transcript": "", "reply": "", "audio": ""}
+    return await answer(device, transcript, speak=True, transcript=transcript)
+
+
+@app.post("/v1/cortana/ask", dependencies=[Depends(require_token)])
+async def ask(body: AskBody, device: str = Depends(device_id)):
+    return await answer(device, body.text.strip()[:2000], speak=body.speak)
+
+
+@app.post("/v1/cortana/reset", dependencies=[Depends(require_token)])
+def reset(device: str = Depends(device_id)):
+    with _state_lock:
+        _history.pop(device, None)
+    return {"ok": True}
+
+
+@app.get("/v1/cortana/audio/{audio_id}", dependencies=[Depends(require_token)])
+def get_audio(audio_id: str):
+    with _state_lock:
+        item = _audio.pop(audio_id, None)
+    if item is None:
+        raise HTTPException(404, "Audio expired")
+    return Response(content=item[1], media_type="application/octet-stream")
+
+
+@app.post("/v1/audio/transcriptions", dependencies=[Depends(require_token)])
+async def openai_transcriptions(file: UploadFile = File(...)):
+    data = await file.read()
+    if len(data) > 25 * 1024 * 1024:
+        raise HTTPException(413, "File too large")
+    audio = wav_bytes_to_float(data) if data[:4] == b"RIFF" else pcm16_to_float(data)
+    return {"text": await run_in_threadpool(transcribe, audio)}
+
+
+@app.post("/v1/audio/speech", dependencies=[Depends(require_token)])
+def openai_speech(body: SpeechBody):
+    return Response(content=pcm_to_wav(synthesize(clean_reply(body.input)[:4000])), media_type="audio/wav")
+
+
+@app.exception_handler(HTTPException)
+async def http_error(_request, exc: HTTPException):
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
+
+
+def main() -> None:
+    if len(TOKEN) < 16 or TOKEN.startswith("change-me"):
+        sys.exit("Set CORTANA_TOKEN in .env to a long random string (16+ characters) first.")
+    import uvicorn
+
+    if os.getenv("CORTANA_PRELOAD", "1") == "1":
+        threading.Thread(target=lambda: (get_stt(), get_tts()), daemon=True).start()
+    uvicorn.run(app, host=HOST, port=PORT, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

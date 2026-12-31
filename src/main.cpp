@@ -11,6 +11,7 @@
 #include "wifi_manager.h"
 #include "screens/lock_screen.h"
 #include "screens/weather_screen.h"
+#include "cortana/cortana_audio.h"
 
 static TFT_eSPI tft;
 static TouchDrvGT911 touch;
@@ -52,6 +53,8 @@ static void trackballRead(lv_indev_t *indev, lv_indev_data_t *data)
     const uint8_t pins[5] = {2, 3, 1, 15, 0};
     uint32_t key = 0;
     for (int i = 0; i < 5; i++) {
+        // LilyGO: GPIO0 (trackball click) is unusable while the mic is on.
+        if (i == 4 && CortanaMicActive()) continue;
         bool now = digitalRead(pins[i]);
         if (now != last[i]) {
             last[i] = now;

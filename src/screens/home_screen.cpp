@@ -4,6 +4,8 @@
 
 // Original persistent outline paths; LVGL retains pointers to these points.
 static const lv_point_precise_t brief[] = {{6,3},{20,3},{25,8},{25,27},{6,27},{6,3},{20,3},{20,8},{25,8},{20,8},{20,3},{20,8},{25,8},{25,27},{6,27},{6,20},{20,20},{6,20},{6,15},{20,15}};
+// Speech bubble with a sound wave inside (original icon).
+static const lv_point_precise_t cortana[] = {{5,4},{25,4},{27,6},{27,19},{25,21},{13,21},{7,27},{8,21},{5,21},{3,19},{3,6},{5,4},{9,12},{11,12},{13,8},{15,17},{17,10},{19,14},{21,12},{23,12}};
 static const lv_point_precise_t salons[] = {{6,24},{24,5},{15,15},{24,24},{15,15},{6,5},{4,7},{4,10},{7,12},{10,10},{10,7},{7,5},{4,7},{7,5},{10,7},{15,15},{10,22},{10,25},{7,27},{4,25},{4,22},{7,20},{10,22}};
 static const lv_point_precise_t reef[] = {{4,15},{10,9},{20,9},{25,15},{20,21},{10,21},{4,15},{1,10},{1,20},{4,15},{10,15},{11,15}};
 static const lv_point_precise_t home[] = {{3,14},{15,4},{27,14},{24,14},{24,26},{18,26},{18,18},{12,18},{12,26},{6,26},{6,14},{3,14}};
@@ -14,7 +16,7 @@ static const lv_point_precise_t settings[] = {{12,3},{18,3},{19,6},{22,7},{25,6}
 
 struct TileInfo { const char *label; AppScreen screen; const lv_point_precise_t *path; uint16_t points; };
 static const TileInfo tiles[] = {
-    {"Brief", AppScreen::Brief, brief, sizeof(brief) / sizeof(*brief)},
+    {"Cortana", AppScreen::Cortana, cortana, sizeof(cortana) / sizeof(*cortana)},
     {"Salons", AppScreen::Salons, salons, sizeof(salons) / sizeof(*salons)},
     {"Reef", AppScreen::Reef, reef, sizeof(reef) / sizeof(*reef)},
     {"Home", AppScreen::HomeAssistant, home, sizeof(home) / sizeof(*home)},

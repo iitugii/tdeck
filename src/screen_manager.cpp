@@ -4,6 +4,7 @@
 #include "screens/settings_screen.h"
 #include "screens/placeholder_screen.h"
 #include "screens/weather_screen.h"
+#include "screens/cortana_screen.h"
 
 static AppScreen current = AppScreen::Lock;
 
@@ -18,6 +19,7 @@ void ScreenManagerShow(AppScreen screen)
         case AppScreen::Home: HomeScreenCreate(lv_screen_active()); break;
         case AppScreen::Settings: SettingsScreenCreate(lv_screen_active()); break;
         case AppScreen::Weather: WeatherScreenCreate(lv_screen_active()); break;
+        case AppScreen::Cortana: CortanaScreenCreate(lv_screen_active()); break;
         default: PlaceholderScreenCreate(lv_screen_active(), screen); break;
     }
 }
