@@ -2,6 +2,8 @@
 
 Standalone LVGL firmware for the LILYGO T-Deck Plus (ESP32-S3, 16 MB flash, 8 MB PSRAM).
 
+**Cortana**, the voice assistant, is on the `cortana` branch. Start with [docs/CORTANA_STATUS.md](docs/CORTANA_STATUS.md).
+
 ## Set up on another computer
 
 ```powershell
