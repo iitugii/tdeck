@@ -1,0 +1,2 @@
+# Windows needs these line endings whatever git is set to
+*.bat text eol=crlf

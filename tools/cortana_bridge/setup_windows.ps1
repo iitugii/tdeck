@@ -1,4 +1,4 @@
-# Cortana bridge setup for Windows. Run from this folder in PowerShell:
+# "Setup Cortana.bat" does all of this and more. This is the by-hand version. Run from this folder in PowerShell:
 #   powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
 # It only touches this folder: makes a Python venv, installs the packages in
 # requirements.txt, downloads one Piper voice and writes .env with a random token.
