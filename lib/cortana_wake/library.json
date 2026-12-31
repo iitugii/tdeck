@@ -1,0 +1,30 @@
+{
+  "name": "cortana_wake",
+  "version": "1.0.0",
+  "description": "On-device \"Cortana\" wake word for the ESP32-S3",
+  "license": "Apache-2.0 AND MIT AND BSD-3-Clause",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "src",
+    "libLDFMode": "off",
+    "flags": [
+      "-O2",
+      "-w",
+      "-std=gnu++14",
+      "-fno-exceptions",
+      "-DTF_LITE_STATIC_MEMORY",
+      "-DTF_LITE_DISABLE_X86_NEON",
+      "-DESP_NN",
+      "-DCONFIG_NN_OPTIMIZED=1",
+      "-Isrc/third_party/tflm",
+      "-Isrc/third_party/tflm/third_party/gemmlowp",
+      "-Isrc/third_party/tflm/third_party/flatbuffers/include",
+      "-Isrc/third_party/tflm/third_party/ruy",
+      "-Isrc/third_party/esp_nn/include",
+      "-Isrc/third_party/esp_nn/src/common",
+      "-Isrc/third_party/microfrontend/include"
+    ]
+  }
+}
