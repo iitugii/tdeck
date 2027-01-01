@@ -34,10 +34,12 @@ The home PC is set up and the T-Deck points at it. The steps below are for setti
 | Hearing her name in the owner's voice | Real T-Deck; 45 of 45 test clips on the laptop's speech model, 8 of 9 on the home PC's |
 | Radio style: "Copy that", "Negative", no closing questions | Laptop's AI model (`qwen3.5:4b`), 58 of 63 replies good |
 | One-click setup | Laptop (RTX 2080 Max-Q 8 GB) and home PC (RTX 5080 16 GB), both Windows |
-| Reminders and to-do list | 187 tests and a simulated T-Deck; the firmware builds |
+| Reminders and to-do list | 235 tests and a simulated T-Deck; the firmware builds |
 | Wi-Fi: reconnects to saved networks by itself | Real T-Deck connects; 40 simulated situations, including a router that often doesn't answer |
 | Wake word load | Real T-Deck: 22-24% of one core |
 | Away from home through the WireGuard tunnel | Real T-Deck on a phone hotspot, UniFi gateway. The first answer took about 37 seconds. Needs the firewall rule for the tunnel's subnet (CORTANA.md, section 3) |
+| Long-term memory (Hindsight), optional: answers from it, and "Remember that ..." saves to it | Home PC, typed questions; about 2 seconds an answer |
+| Daily sales, clients and cash from a salon dashboard, optional | Home PC, typed questions. Read only, and the numbers never come from the AI model |
 | Weather from the dashboard | Laptop's AI model, 49 of 52 answers right; T-Deck part only simulated and built |
 
 ## Not checked yet
@@ -49,6 +51,13 @@ The home PC is set up and the T-Deck points at it. The steps below are for setti
 - Weather on the real T-Deck. Open the Weather screen once so there's a forecast, then ask "Will it rain tomorrow?"
 - The radio style on the home PC's `gemma4:12b`. The wording was tuned for the laptop's small model, so it may need a change (`SYSTEM_PROMPT` in `cortana_bridge.py`).
 - Battery life with Hands-free on.
+
+## Optional extras
+
+Set these in `tools\cortana_bridge\.env` and restart her. `.env.example` explains them. Nothing needs flashing.
+
+- **Memory:** `MEMORY_URL` and `MEMORY_KEY_FILE`. She can save, but not delete.
+- **Sales:** `SALES_SITES`, and a `SALES_PASSWORD_...` for each. Anyone holding the T-Deck can ask.
 
 ## Known limits
 
@@ -82,4 +91,4 @@ tools\cortana_bridge\.venv\Scripts\python.exe -m pip install pytest
 tools\cortana_bridge\.venv\Scripts\python.exe -m pytest tools\cortana_bridge\tests
 ```
 
-187 pass. They don't need a T-Deck, Ollama or a key.
+235 pass. They don't need a T-Deck, Ollama or a key.

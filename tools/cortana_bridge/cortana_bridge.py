@@ -45,14 +45,16 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-import cortana_todo
-
 try:  # optional: read settings from a .env file next to this script
     from dotenv import load_dotenv
 
     load_dotenv(Path(__file__).with_name(".env"))
 except ImportError:
     pass
+
+import cortana_memory  # noqa: E402  (they read their settings when imported)
+import cortana_sales  # noqa: E402
+import cortana_todo  # noqa: E402
 
 log = logging.getLogger("cortana")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -120,6 +122,17 @@ _WITH_WEATHER = {"{live}": "news, scores or traffic",
 Thursday.) Do I need a jacket? -> Affirmative. It's 58 and overcast, with rain likely.
 (Weather now: 58 F, overcast. No forecast after Thursday.) Will it rain next week? -> I only have the forecast \
 through Thursday."""}
+
+# Added when she has long-term memory. Without the last sentence, small models make up an answer.
+MEMORY_PROMPT = """
+You also have a long-term memory about the user: their projects, business, plans, tools and preferences. What fits the \
+question comes in the note as "From my long-term memory"; "the user" there is the person you are talking to, so say \
+"you". Use only what answers the question and leave the rest out. If you are asked about the user's own life, business, \
+things or plans, and neither the note nor this conversation has the answer, say "Negative. I don't have that in memory." \
+and never guess. The memory has no live numbers, such as today's sales.
+(From my long-term memory: The user's boat is a 21-foot Bayliner. The user stores the boat in Key Largo.) Where's my \
+boat? -> In Key Largo.
+What's my sister's name? -> Negative. I don't have that in memory."""
 
 SAMPLE_RATE = 16000
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024   # ~65 s of audio; the T-Deck sends at most 20 s
@@ -339,10 +352,13 @@ def system_message(weather: str = "") -> dict:
     prompt = SYSTEM_PROMPT
     for name, words in (_WITH_WEATHER if weather else _WITHOUT_WEATHER).items():
         prompt = prompt.replace(name, words)
+    if cortana_memory.enabled():
+        prompt += MEMORY_PROMPT
     return {"role": "system", "content": prompt + (f"\nYou are talking with {USER_NAME}." if USER_NAME else "")}
 
 
-def with_note(text: str, history: list[dict], weather: str = "", todo: str = "", now: datetime | None = None) -> str:
+def with_note(text: str, history: list[dict], weather: str = "", todo: str = "", now: datetime | None = None,
+              memory: str = "") -> str:
     """The user's words after a note with the time, the weather and what they said before. Small models get these
     wrong when they are further away, such as in the system message. The note isn't kept in the conversation."""
     def day(moment):
@@ -353,6 +369,8 @@ def with_note(text: str, history: list[dict], weather: str = "", todo: str = "",
         note += f" {weather}"
     if todo:
         note += f" {todo}"
+    if memory:
+        note += f" {memory}"
     told = [turn["content"] for turn in history if turn["role"] == "user" and not turn["content"].endswith("?")][-6:]
     if told:
         note += " Earlier I told you: " + " ".join(told)
@@ -371,7 +389,9 @@ def remember(device: str, text: str, reply: str) -> None:
 async def ask_llm(device: str, text: str, weather: str = "", todo: str = "", now: datetime | None = None) -> str:
     with _state_lock:
         history = list(_history[device])
-    messages = [system_message(weather), *history, {"role": "user", "content": with_note(text, history, weather, todo, now)}]
+    memory = await cortana_memory.look_up(text) if cortana_memory.worth_a_look(text) else ""
+    messages = [system_message(weather), *history,
+                {"role": "user", "content": with_note(text, history, weather, todo, now, memory)}]
     payload = {
         "model": LLM_MODEL,
         "messages": messages,
@@ -416,6 +436,23 @@ def ask_list(device: str, text: str, todo: cortana_todo.Todo | None) -> tuple[st
     return done
 
 
+async def ask_memory(device: str, text: str) -> str | None:
+    """"Remember that ...", without the language model. None if the text is about something else."""
+    if not cortana_memory.enabled():
+        return None
+    if cortana_memory.wants_to_forget(text):
+        reply = "Negative. I can't delete memories. You can do that in Hindsight on your PC."
+    elif fact := cortana_memory.fact_to_save(text):
+        if await cortana_memory.save(fact, datetime.now()):
+            reply = f"Copy that. I'll remember: {cortana_todo.lower_first(cortana_todo.to_you(fact))}."
+        else:
+            reply = "Negative. I can't reach my memory, so that wasn't saved."
+    else:
+        return None
+    remember(device, text, reply)
+    return reply
+
+
 def store_audio(pcm: bytes) -> str:
     now = time.time()
     audio_id = secrets.token_urlsafe(12)
@@ -429,8 +466,13 @@ def store_audio(pcm: bytes) -> str:
 async def answer(device: str, text: str, speak: bool, transcript: str | None = None, weather: str = "",
                  todo: str = "") -> dict:
     items = cortana_todo.parse_todo(todo, datetime.now())
-    if done := ask_list(device, text, items):
+    if done := ask_list(device, cortana_memory.as_reminder(text), items):
         reply, actions = done
+    elif saved := await ask_memory(device, text):
+        reply, actions = saved, []
+    elif sales := await cortana_sales.answer(text, datetime.now()):
+        remember(device, text, sales)
+        reply, actions = sales, []
     else:
         words = items.in_words() if items and cortana_todo.about_list(text) else ""
         reply = await ask_llm(device, text, weather_words(weather), words, items and items.now) if text else ""

@@ -1,5 +1,7 @@
 import os, sys, json, io, wave
 os.environ["CORTANA_TOKEN"]="test-token-1234567890"
+os.environ["SALES_SITES"]=""
+os.environ["MEMORY_URL"]=""                # never the real memory
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np, httpx, pytest
 import cortana_bridge as cb
