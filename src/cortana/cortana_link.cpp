@@ -25,11 +25,21 @@ bool bridgeAnswers(uint32_t timeoutMs)
     return ok;
 }
 
+// True when the PC's address belongs to the network the T-Deck is on. The tunnel is no use then: traffic for that
+// address never enters it.
+bool onPcNetwork()
+{
+    IPAddress pc;
+    if (!pc.fromString(CORTANA_BRIDGE_HOST)) return false;
+    uint32_t mask = WiFi.subnetMask();
+    return ((uint32_t)pc & mask) == ((uint32_t)WiFi.localIP() & mask);
+}
+
 // On the same network. A lost first packet is only sent again after 3 seconds, so several short tries find the PC
 // sooner than one long one. Away from home this delays the tunnel, so it gets fewer tries then.
 bool answersDirectly()
 {
-    constexpr int tries = CORTANA_WG_ENABLED ? 2 : 5;
+    const int tries = CORTANA_WG_ENABLED && !onPcNetwork() ? 2 : 5;
     for (int i = 0; i < tries; i++) {
         if (bridgeAnswers(900)) {
             if (i > 0) Serial.printf("Cortana: the PC answered on try %d\n", i + 1);
@@ -74,6 +84,7 @@ bool CortanaLinkEnsure()
     }
 
 #if CORTANA_WG_ENABLED
+    if (onPcNetwork()) tunnelDown();           // back home
     if (wg.is_initialized()) {
         if (bridgeAnswers(3000)) { mode = CortanaLinkMode::Tunnel; return true; }
         // Network changed under us (e.g. back on home Wi-Fi): drop the tunnel and retry.
@@ -84,6 +95,10 @@ bool CortanaLinkEnsure()
     if (answersDirectly()) { mode = CortanaLinkMode::Direct; return true; }
 
 #if CORTANA_WG_ENABLED
+    if (onPcNetwork()) {
+        mode = CortanaLinkMode::Offline;
+        return false;
+    }
     if (!clockIsSet()) {
         Serial.println("Cortana: clock not set yet, can't start tunnel");
         mode = CortanaLinkMode::Offline;
@@ -93,10 +108,18 @@ bool CortanaLinkEnsure()
     local.fromString(CORTANA_WG_LOCAL_IP);
     Serial.println("Cortana: starting WireGuard tunnel");
     if (wg.begin(local, CORTANA_WG_PRIVATE_KEY, CORTANA_WG_ENDPOINT, CORTANA_WG_PEER_PUBLIC_KEY, CORTANA_WG_PORT)) {
-        // First handshake usually completes within a second or two.
-        for (int i = 0; i < 6; i++) {
-            if (bridgeAnswers(1500)) { mode = CortanaLinkMode::Tunnel; return true; }
+        // First handshake usually completes within a second or two. Until then every try fails at once
+        // ("Host is unreachable"), so this goes by time and not by the number of tries.
+        uint32_t started = millis();
+        while (millis() - started < 15000) {
+            if (bridgeAnswers(1500)) {
+                Serial.printf("Cortana: tunnel up after %u ms\n", (unsigned)(millis() - started));
+                mode = CortanaLinkMode::Tunnel;
+                return true;
+            }
+            delay(250);
         }
+        Serial.println("Cortana: no answer through the tunnel");
         tunnelDown();
     }
 #endif

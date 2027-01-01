@@ -37,6 +37,7 @@ The home PC is set up and the T-Deck points at it. The steps below are for setti
 | Reminders and to-do list | 187 tests and a simulated T-Deck; the firmware builds |
 | Wi-Fi: reconnects to saved networks by itself | Real T-Deck connects; 40 simulated situations, including a router that often doesn't answer |
 | Wake word load | Real T-Deck: 22-24% of one core |
+| Away from home through the WireGuard tunnel | Real T-Deck on a phone hotspot, UniFi gateway. The first answer took about 37 seconds. Needs the firewall rule for the tunnel's subnet (CORTANA.md, section 3) |
 | Weather from the dashboard | Laptop's AI model, 49 of 52 answers right; T-Deck part only simulated and built |
 
 ## Not checked yet
@@ -48,7 +49,6 @@ The home PC is set up and the T-Deck points at it. The steps below are for setti
 - Weather on the real T-Deck. Open the Weather screen once so there's a forecast, then ask "Will it rain tomorrow?"
 - The radio style on the home PC's `gemma4:12b`. The wording was tuned for the laptop's small model, so it may need a change (`SYSTEM_PROMPT` in `cortana_bridge.py`).
 - Battery life with Hands-free on.
-- Away from home through the WireGuard tunnel. The PC's firewall also needs a rule for the tunnel's subnet (CORTANA.md, section 3).
 
 ## Known limits
 
