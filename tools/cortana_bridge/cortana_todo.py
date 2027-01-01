@@ -354,6 +354,15 @@ _DONE_ALONE = re.compile(r"^(?:done|it's done|that's done|all done|i did(?: it| 
                          r"dismiss(?: it| that)?)$", re.I)
 _CONFIRM = re.compile(r"^(?:confirm(?:ed)?|yes|yes,? (?:clear|delete|do) (?:it|them|that)(?: all)?|do it|clear it|affirmative)$", re.I)
 _LEADS_TO_ITEM = re.compile(r"^(?:(?:to|about|that|of|for|called|named|saying|again)\b[ ,]*)+", re.I)
+# "Add" is short and Whisper often hears something else: "I'm setting up the model to my to-do list". Nobody says that
+# for another reason, so it's an add, unless it tells what already happened ("I already added milk to my list").
+_MY_LIST = r"(?:my|the|our) (?:[\w-]+ )?(?:to[- ]?dos?(?: list)?|list|tasks|task list)"
+_ADD_MISHEARD = re.compile(
+    rf"^(?:(?:i|we) (?:need|want|have|would like) to add |(?:i'd like to|let's|let me|i'll) add |"
+    rf"(?:(?:i'm|i am|i'd|at|ad|ed|had|hat|out|adding) )*)(?P<what>.+?) (?:to|onto) {_MY_LIST}$", re.I)
+_NOT_AN_ADD = re.compile(r"\b(?:added|already|moved|went|go|goes|going|got|get|back|access|link|changes?|listen(?:ing)?|"
+                         r"not|don't|didn't|can't|couldn't|never)\b", re.I)
+_ENDS_WITH_LIST = re.compile(rf"\b(?:to|on|onto|in|into) {_MY_LIST}$", re.I)
 _ADD_ALONE = re.compile(r"^add (?P<what>(?!.* (?:to|into|in) )[^\d+]+)$", re.I)      # "add milk", but not "add 5 and 7"
 _QUESTION = re.compile(r"^(?:did|do|does|have|has|had|will|would|should|when|why|how|what|who|where|which|is|are|was|were)\b", re.I)
 _REMIND_ME_WHAT = re.compile(r"^remind me (?:again )?(?:of )?(?:what|who|whose|where|why|how|which)\b", re.I)
@@ -445,7 +454,8 @@ class Lists:
             return self.read(said, todo)
         if _DONT.search(said):
             raise Problem('Negative. To drop one, say it like: "cancel my reminder to call the shop".')
-        if _REMIND_ME_WHAT.match(said) or _QUESTION.match(said):
+        if _REMIND_ME_WHAT.match(said) or _QUESTION.match(said) and \
+                not (said.lower().startswith("had ") and _ADD_MISHEARD.match(said)):
             return None
         if _WHEN_I.search(said):
             raise Problem(f"Negative. I can only remind you at a set time. {HOW}")
@@ -462,6 +472,10 @@ class Lists:
         if m := _REMOVE.match(said):
             if found := self.find(device, m["what"], todo, sure=on_list):
                 return self.finish("remove", found, device, todo)
+        if (m := _ADD_MISHEARD.match(said)) and not _NOT_AN_ADD.search(said):
+            return self.add(device, m["what"], "", said, todo)
+        if _ENDS_WITH_LIST.search(said):        # the language model would say "Copy that" and nothing would happen
+            return 'Negative. I didn\'t get that, so your list is unchanged. Say it like: "add milk to my list".', []
         if on_list and _COMMAND.match(said):
             return f"Negative. I didn't get that. {HOW}", []
         return None

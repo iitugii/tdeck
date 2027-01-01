@@ -69,6 +69,20 @@ def test_add(said, text, at):
     assert reply.startswith("Copy that.")
     assert bool(at) == any(day in reply for day in ("today", "tonight", "tomorrow", "Saturday", "Sunday", "Monday", "Tuesday", "January"))
 
+@pytest.mark.parametrize("said,text", [
+    ("I'm setting up my local model to my to-do list.", "Setting up my local model"),      # heard on Dec 31, 2026
+    ("At milk to my list.", "Milk"), ("Had call the plumber to my to-do list", "Call the plumber"),
+    ("Setting up my local model to my to-do list", "Setting up my local model"),
+    ("I need to add milk to my list.", "Milk"), ("I'm adding milk to my list.", "Milk"), ("Let's add milk to the list", "Milk")])
+def test_add_when_add_was_misheard(said, text):
+    assert ask(said)[1] == [{"do": "add", "text": text}]
+
+@pytest.mark.parametrize("said", ["I already added milk to my list.", "I didn't get to my list.", "There's milk on my list.",
+                                  "Let's go back to my to-do list."])
+def test_never_sounds_like_it_was_added(said):
+    reply, actions = ask(said)
+    assert reply.startswith("Negative.") and "unchanged" in reply and actions == []
+
 def test_add_says_what_and_when():
     assert ask("Remind me at 5 to call my wife")[0] == "Copy that. Call your wife, 5 PM tomorrow."
     assert ask("Add milk to my list")[0] == "Copy that. On your list: milk."
