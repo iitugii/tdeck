@@ -26,7 +26,9 @@ struct SettingsView {
     String connectingSsid;
     bool scanning = false;
     bool connecting = false;
+    int failures = 0;
     bool wifiOff = false;
+    WifiAttempt shownAttempt = WifiAttempt::None;
 } view;
 
 lv_obj_t *button(lv_obj_t *parent, int x, int y, int width, const char *text, lv_event_cb_t event)
@@ -178,6 +180,21 @@ void scan(lv_event_t *)
     WifiManagerRequestScan();
 }
 
+// What the T-Deck is doing by itself, so a saved network does not look like it needs a tap.
+void showConnection()
+{
+    WifiAttempt attempt = WifiManagerAttempt();
+    if (attempt == view.shownAttempt) return;
+    view.shownAttempt = attempt;
+    if (attempt == WifiAttempt::Connected)
+        lv_label_set_text_fmt(view.status, WifiManagerStored() ? "%s: connected, %d dBm" : "%s: not saved, %d dBm",
+                              WifiManagerNetwork(), WifiManagerSignal());
+    else if (attempt == WifiAttempt::Connecting && view.failedSsid.isEmpty())
+        lv_label_set_text_fmt(view.status, "Connecting to %s...", WifiManagerNetwork());
+    else if (attempt == WifiAttempt::Failed && view.failedSsid.isEmpty())
+        lv_label_set_text(view.status, "Looking for saved networks...");
+}
+
 void populateNetworks()
 {
     view.scanning = false;
@@ -202,6 +219,7 @@ void populateNetworks()
         lv_label_set_text_fmt(view.status, "Showing %d of %d networks", visible, count);
     else
         lv_label_set_text_fmt(view.status, visible == 0 ? "No networks found - scan again" : "%d networks found", visible);
+    view.shownAttempt = WifiAttempt::None;
 }
 
 void poll(lv_timer_t *)
@@ -223,13 +241,23 @@ void poll(lv_timer_t *)
     if (view.connecting) {
         if (WifiManagerAttempt() == WifiAttempt::Connected) {
             view.connecting = false;
-            lv_label_set_text(view.status, "Connected and saved");
+            view.failures = 0;
+            view.shownAttempt = WifiAttempt::Connected;
+            lv_label_set_text(view.status, WifiManagerStored() ? "Connected and saved" : "Connected, but could not save");
         } else if (WifiManagerAttempt() == WifiAttempt::Failed) {
             view.connecting = false;
-            view.failedSsid = view.connectingSsid;
-            reportError("Connection failed - check password");
+            view.shownAttempt = WifiAttempt::Failed;
+            WifiFailure why = WifiManagerFailure();
+            // Ask for the password again only when it was refused, or when a second try fails too.
+            if (why == WifiFailure::Password || ++view.failures >= 2) view.failedSsid = view.connectingSsid;
+            char message[40];
+            if (why == WifiFailure::WeakSignal) snprintf(message, sizeof(message), "Signal too weak (%d dBm)", WifiManagerSignal());
+            else strlcpy(message, why == WifiFailure::Password ? "Failed - check password" :
+                         why == WifiFailure::NotFound ? "Network not found" : "Router did not answer", sizeof(message));
+            reportError(message);
         }
     }
+    if (!view.scanning && !view.connecting) showConnection();
 }
 
 void toggleRadio(lv_event_t *event)

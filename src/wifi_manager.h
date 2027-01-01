@@ -27,5 +27,14 @@ const WifiNetwork &WifiManagerResult(size_t index);
 // A null password uses the saved one.
 void WifiManagerConnect(const char *ssid, const char *password);
 WifiAttempt WifiManagerAttempt();
+// The network being joined or in use; empty when there is none.
+const char *WifiManagerNetwork();
+enum class WifiFailure { NoAnswer, NotFound, Password, WeakSignal };
+// Why the last attempt failed.
+WifiFailure WifiManagerFailure();
+// The last known strength of that network in dBm, or 0 when it has not been heard.
+int WifiManagerSignal();
+// False when the current network could not be written to flash and would be forgotten on restart.
+bool WifiManagerStored();
 bool WifiManagerIsSaved(const char *ssid);
 bool WifiManagerRemember(const char *ssid, const char *password);
