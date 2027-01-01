@@ -1,6 +1,7 @@
 #include "cortana_client.h"
 #include "cortana_audio.h"
 #include "cortana_link.h"
+#include "../todo_service.h"
 #include "../weather_service.h"
 #include <cortana_wake.h>
 #include <Arduino.h>
@@ -15,7 +16,7 @@
 #endif
 
 namespace {
-enum class Cmd : uint8_t { Listen, Ask, Reset, HandsFreeChanged };
+enum class Cmd : uint8_t { Listen, Ask, Reset, HandsFreeChanged, Announce };
 enum class Answer { Done, NotCortana, OnlyCortana };   // the last two only after the wake word
 struct Command { Cmd cmd; char text[256]; };
 
@@ -24,6 +25,7 @@ SemaphoreHandle_t lock = nullptr;
 volatile bool stopListening = false;
 volatile bool cancelled = false;
 volatile bool busy = false;
+volatile bool announcing = false;
 volatile bool handsFree = false;
 CortanaSnapshot shared = {};
 
@@ -96,11 +98,37 @@ void addWeather(HTTPClient &http)
     if (weather[0]) http.addHeader("X-Cortana-Weather", weather);
 }
 
+// What the dashboard knows that helps her answer. With the to-do list she can also change it.
+void addContext(HTTPClient &http)
+{
+    addWeather(http);
+    http.addHeader("X-Cortana-Todo", TodoJson());
+}
+
+// Carries out what she understood, such as {"do":"add","text":"Call the shop","at":"2026-12-31T17:00"}.
+void applyTodo(JsonArrayConst actions)
+{
+    for (JsonObjectConst action : actions) {
+        const char *what = action["do"] | "";
+        uint16_t id = action["id"] | 0;
+        time_t at = TodoParseTime(action["at"] | "");
+        bool ok = true;
+        if (strcmp(what, "add") == 0) ok = TodoAdd(action["text"] | "", at);
+        else if (strcmp(what, "done") == 0) ok = TodoSetDone(id, true);
+        else if (strcmp(what, "remove") == 0) ok = TodoRemove(id);
+        else if (strcmp(what, "snooze") == 0) ok = TodoSnooze(id, at);
+        else if (strcmp(what, "clear_done") == 0) TodoClearDone();
+        else if (strcmp(what, "clear") == 0) TodoClear();
+        else ok = false;
+        if (!ok) Serial.printf("Cortana: to-do action \"%s\" failed\n", what);
+    }
+}
+
 bool connectHome()
 {
     setState(CortanaState::Connecting, "Reaching home...");
     if (CortanaLinkEnsure()) return true;
-    setState(CortanaState::Error, WiFi.status() == WL_CONNECTED ? "Can't reach home PC" : "No Wi-Fi");
+    setState(CortanaState::Error, WiFi.status() == WL_CONNECTED ? "No answer from " CORTANA_BRIDGE_HOST : "No Wi-Fi");
     return false;
 }
 
@@ -175,6 +203,7 @@ Answer handleAnswer(HTTPClient &http, int code, const char *typedQuestion)
     String audio = doc["audio"] | "";
     setText(heard, reply);
     if (cancelled) { setState(CortanaState::Idle, idleStatus()); return Answer::Done; }
+    applyTodo(doc["todo"].as<JsonArrayConst>());
     if (strlen(heard) == 0 && strlen(reply) == 0) {
         setState(CortanaState::Idle, "Didn't catch that");
         return Answer::Done;
@@ -252,7 +281,7 @@ Answer sendRecording(size_t count, bool checkWakeWord)
     }
     addHeaders(http);
     http.addHeader("Content-Type", "audio/l16; rate=16000; channels=1");
-    addWeather(http);
+    addContext(http);
     if (checkWakeWord) http.addHeader("X-Cortana-Wake", "1");
     int code = http.POST(reinterpret_cast<uint8_t *>(recordBuf), count * sizeof(int16_t));
     return handleAnswer(http, code, nullptr);
@@ -373,7 +402,7 @@ void doAsk(const char *text)
     http.setTimeout(65000);
     if (!http.begin(url("/v1/cortana/ask"))) { setState(CortanaState::Error, "HTTP setup failed"); return; }
     addHeaders(http);
-    addWeather(http);
+    addContext(http);
     http.addHeader("Content-Type", "application/json");
     DynamicJsonDocument req(1024);
     req["text"] = text;
@@ -396,6 +425,37 @@ void doReset()
         http.end();
     }
     setState(CortanaState::Idle, "New conversation");
+}
+
+void doAnnounce(const char *text)
+{
+    static const uint16_t notes[] = {784, 988, 1175, 784, 988, 1175};
+    announcing = true;
+    for (size_t i = 0; i < 6 && !cancelled; i++) {
+        if (i == 3) delay(200);
+        CortanaSpeakerBeep(notes[i], 140);
+    }
+    // The chime is what matters. If home can't be reached, that's all.
+    if (text[0] && !cancelled && CortanaLinkEnsure()) {
+        HTTPClient http;
+        http.setTimeout(15000);
+        if (http.begin(url("/v1/cortana/say"))) {
+            addHeaders(http);
+            http.addHeader("Content-Type", "application/json");
+            StaticJsonDocument<256> doc;
+            doc["text"] = text;
+            String body;
+            serializeJson(doc, body);
+            int code = http.POST(body);
+            String audio;
+            if (code == 200 && !deserializeJson(doc, http.getString())) audio = doc["audio"] | "";
+            else Serial.printf("Cortana: couldn't say a reminder (%d)\n", code);
+            http.end();
+            playReply(audio);
+        }
+    }
+    announcing = false;
+    setState(CortanaState::Idle, idleStatus());
 }
 
 void worker(void *)
@@ -423,6 +483,7 @@ void worker(void *)
         else if (c.cmd == Cmd::Listen) doListen();
         else if (c.cmd == Cmd::Ask) doAsk(c.text);
         else if (c.cmd == Cmd::Reset) doReset();
+        else if (c.cmd == Cmd::Announce) doAnnounce(c.text);
         busy = false;
         if (wakeRunning) {
             dropStaleAudio();
@@ -431,13 +492,13 @@ void worker(void *)
     }
 }
 
-void post(Cmd cmd, const char *text)
+bool post(Cmd cmd, const char *text)
 {
-    if (queue == nullptr || busy) return;
+    if (queue == nullptr || busy) return false;
     Command c = {};
     c.cmd = cmd;
     if (text) strlcpy(c.text, text, sizeof(c.text));
-    xQueueSend(queue, &c, 0);
+    return xQueueSend(queue, &c, 0) == pdTRUE;
 }
 }
 
@@ -478,6 +539,17 @@ void CortanaClientCancel()
 }
 
 void CortanaClientResetConversation() { post(Cmd::Reset, nullptr); }
+
+bool CortanaClientAnnounce(const char *text)
+{
+    CortanaClientInit();
+    return post(Cmd::Announce, text);
+}
+
+void CortanaClientStopAnnouncing()
+{
+    if (announcing) cancelled = true;
+}
 
 void CortanaClientSetHandsFree(bool on)
 {

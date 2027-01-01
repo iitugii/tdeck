@@ -353,7 +353,7 @@ def open_firewall(port):
         if str(port) in allowed():
             say("Allowed, for your own network only.")
             return
-    say("NOT allowed yet, so the T-Deck may say \"Can't reach home PC\". Run this again and choose Yes.")
+    say("NOT allowed yet, so the T-Deck may say \"No answer from...\". Run this again and choose Yes.")
 
 
 # -------------------------------------------------------------------- tests

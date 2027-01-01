@@ -2,7 +2,9 @@
 
 Updated Dec 31, 2026. Everything is on the `cortana` branch; `main` doesn't have Cortana yet. How it all works is in [CORTANA.md](CORTANA.md).
 
-## Continue on the home PC
+The home PC is set up and the T-Deck points at it. The steps below are for setting up another PC.
+
+## Set up on another PC
 
 1. Get the project:
    ```powershell
@@ -31,19 +33,25 @@ Updated Dec 31, 2026. Everything is on the `cortana` branch; `main` doesn't have
 | "Cortana, ..." hands-free, answers out loud | Real T-Deck and laptop |
 | Hearing her name in the owner's voice | Real T-Deck; 45 of 45 test clips on the laptop's speech model, 8 of 9 on the home PC's |
 | Radio style: "Copy that", "Negative", no closing questions | Laptop's AI model (`qwen3.5:4b`), 58 of 63 replies good |
-| One-click setup | Laptop (Windows, RTX 2080 Max-Q 8 GB) |
+| One-click setup | Laptop (RTX 2080 Max-Q 8 GB) and home PC (RTX 5080 16 GB), both Windows |
+| Reminders and to-do list | 176 tests and a simulated T-Deck; the firmware builds |
+| Wi-Fi: reconnects to saved networks by itself | Real T-Deck connects; 40 simulated situations, including a router that often doesn't answer |
+| Wake word load | Real T-Deck: 22-24% of one core |
 | Weather from the dashboard | Laptop's AI model, 49 of 52 answers right; T-Deck part only simulated and built |
 
 ## Not checked yet
 
+- **Cortana reaching the home PC every time.** On Dec 31 she often said "Can't reach home PC". The T-Deck's Wi-Fi signal was very weak (-81 to -94 dBm), so this is probably the signal and not the PC. She now tries for 4.5 seconds instead of 0.6, and names the address that didn't answer.
+- **Why the signal is weak.** Scan in Settings > Wi-Fi a few feet from the router. About -30 to -55 dBm there means the usual spot is too far away: add a 2.4 GHz extender. Still -70 or lower means the T-Deck's built-in antenna is probably bad or blocked.
+- Reminders on the real T-Deck.
 - Weather on the real T-Deck. Open the Weather screen once so there's a forecast, then ask "Will it rain tomorrow?"
-- The home PC: setup there, and the radio style on `gemma4:12b`. The wording was tuned for the laptop's small model, so it may need a change (`SYSTEM_PROMPT` in `cortana_bridge.py`).
-- Battery life with Hands-free on, and `wake word uses N% of one core` in the serial monitor. At 90% Hands-free turns itself off.
+- The radio style on the home PC's `gemma4:12b`. The wording was tuned for the laptop's small model, so it may need a change (`SYSTEM_PROMPT` in `cortana_bridge.py`).
+- Battery life with Hands-free on.
 - Away from home through the WireGuard tunnel. The PC's firewall also needs a rule for the tunnel's subnet (CORTANA.md, section 3).
 
 ## Known limits
 
-- She can't control anything yet: no lights, locks, timers, calls or messages. She says "Negative" to those on purpose. Without that wording, the small model claimed the front door was locked.
+- She can't control anything yet except the to-do list: no lights, locks, timers, calls or messages. She says "Negative" to those on purpose. Without that wording, the small model claimed the front door was locked.
 - She sometimes forgets what you told her a moment ago ("Where did I park?"). A bigger model should do better.
 - She uses the PC's clock, so on a trip she gives home time.
 - After a trip, the weather needs a new GPS fix to be right for the new place.
@@ -51,8 +59,10 @@ Updated Dec 31, 2026. Everything is on the `cortana` branch; `main` doesn't have
 
 ## If something goes wrong
 
+- **Wi-Fi keeps dropping or won't connect:** look at the dBm number in Settings > Wi-Fi. Around -50 is strong; at -80 or lower most connections fail. For details, run `.venv\Scripts\pio.exe device monitor` and read the `Wi-Fi:` lines. Reasons 2 and 39 mean the router didn't answer in time, 201 means the network wasn't found, and 15, 202 or 204 usually mean a wrong password.
 - **She plays your voice back instead of answering:** `temp_catcher.py`, an early stand-in on the laptop, is running. Run setup and let it close it.
-- **Nothing happens:** check the dot by the clock (Hands-free is on), then the bridge window. `false trigger ignored` means she didn't recognize her name. No new line means the T-Deck can't reach the PC, often a firewall. Norton has its own.
+- **Nothing happens:** check the dot by the clock (Hands-free is on), then the bridge window. `false trigger ignored` means she didn't recognize her name. No new line means the T-Deck can't reach the PC.
+- **"No answer from ...":** check that Cortana's window is open on the PC, then run `Check Connection.bat`. It looks for the T-Deck on the PC's network and for firewall rules in the way.
 - **Setup stops:** it says why, and saves a report without keys in `dist-private\cortana_setup_report.txt`.
 
 ## Next ideas
@@ -69,4 +79,4 @@ tools\cortana_bridge\.venv\Scripts\python.exe -m pip install pytest
 tools\cortana_bridge\.venv\Scripts\python.exe -m pytest tools\cortana_bridge\tests
 ```
 
-61 pass. They don't need a T-Deck, Ollama or a key.
+176 pass. They don't need a T-Deck, Ollama or a key.

@@ -178,6 +178,36 @@ def test_weather_reaches_the_model(monkeypatch):
     assert "Weather now" not in str(msgs) and "I don't have live weather yet" in msgs[0]["content"]
     assert "{" not in msgs[0]["content"]
 
+TODO = {"X-Cortana-Todo": '{"now":"2026-12-31T18:22","items":[[4,"Call the shop","2026-12-31T20:00"]]}'}
+
+def test_reminders_skip_the_model(monkeypatch):
+    c.post("/v1/cortana/reset", headers=H); seen.clear()
+    r = c.post("/v1/cortana/ask", json={"text":"Remind me at 5 to feed the fish.","speak":True}, headers={**H, **TODO}).json()
+    assert r["todo"] == [{"do":"add","text":"Feed the fish","at":"2027-01-01T17:00"}] and "5 PM tomorrow" in r["reply"] and r["audio"]
+    assert not seen                                      # the language model wasn't asked
+    c.post("/v1/cortana/ask", json={"text":"When is my reminder to call the shop?","speak":False}, headers={**H, **TODO})
+    msgs = seen["payload"]["messages"]
+    assert "My to-do list: Call the shop, 8 PM tonight." in msgs[-1]["content"] and "Now: 6:22 PM, Thursday, December 31, 2026" in msgs[-1]["content"]
+    assert msgs[1]["content"] == "Remind me at 5 to feed the fish."      # she knows what was just said
+    r = c.post("/v1/cortana/ask", json={"text":"Hello","speak":False}, headers={**H, **TODO}).json()
+    assert "todo" not in r and "to-do list" not in seen["payload"]["messages"][-1]["content"]
+
+def test_old_firmware_has_no_reminders():
+    seen.clear()
+    r = c.post("/v1/cortana/ask", json={"text":"Remind me at 5 to feed the fish.","speak":False}, headers=H).json()
+    assert "todo" not in r and seen                      # so she says she can't, as before
+
+def test_a_bug_in_the_list_never_claims_success(monkeypatch):
+    monkeypatch.setattr(cb._lists, "handle", lambda *a: 1/0)
+    r = c.post("/v1/cortana/ask", json={"text":"Remind me at 5 to eat","speak":False}, headers={**H, **TODO}).json()
+    assert r["reply"].startswith("Negative.") and "todo" not in r
+
+def test_say():
+    r = c.post("/v1/cortana/say", json={"text":"Reminder. Call my wife."}, headers=H).json()
+    assert len(c.get(r["audio"], headers=H).content) > 0
+    assert c.post("/v1/cortana/say", json={"text":"x"}).status_code==401
+    assert c.post("/v1/cortana/say", json={"text":""}, headers=H).json()=={"audio":""}
+
 def test_note_has_the_time_and_what_was_said(monkeypatch):
     clock(monkeypatch, 2026, 12, 31, 13, 6)
     history = [{"role":"user","content":"My truck is on level three."}, {"role":"assistant","content":"Copy that."},

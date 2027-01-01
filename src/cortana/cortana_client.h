@@ -15,6 +15,11 @@ void CortanaClientAsk(const char *text);
 void CortanaClientCancel();           // stops playback / drops the pending answer
 void CortanaClientResetConversation();
 
+// Chimes, then says the text if the home bridge can be reached. "" only chimes.
+// Returns false if she is busy; try again later.
+bool CortanaClientAnnounce(const char *text);
+void CortanaClientStopAnnouncing();
+
 // Listens for "Cortana" whenever nothing else is going on. The mic must already be on.
 void CortanaClientSetHandsFree(bool on);
 bool CortanaClientHandsFree();        // turns itself off if the wake word can't run

@@ -25,6 +25,22 @@ bool bridgeAnswers(uint32_t timeoutMs)
     return ok;
 }
 
+// On the same network. A lost first packet is only sent again after 3 seconds, so several short tries find the PC
+// sooner than one long one. Away from home this delays the tunnel, so it gets fewer tries then.
+bool answersDirectly()
+{
+    constexpr int tries = CORTANA_WG_ENABLED ? 2 : 5;
+    for (int i = 0; i < tries; i++) {
+        if (bridgeAnswers(900)) {
+            if (i > 0) Serial.printf("Cortana: the PC answered on try %d\n", i + 1);
+            return true;
+        }
+    }
+    Serial.printf("Cortana: no answer from %s:%d. The T-Deck is %s, signal %d dBm\n", CORTANA_BRIDGE_HOST,
+                  CORTANA_BRIDGE_PORT, WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+    return false;
+}
+
 #if CORTANA_WG_ENABLED
 bool clockIsSet()
 {
@@ -65,7 +81,7 @@ bool CortanaLinkEnsure()
     }
 #endif
 
-    if (bridgeAnswers(600)) { mode = CortanaLinkMode::Direct; return true; }
+    if (answersDirectly()) { mode = CortanaLinkMode::Direct; return true; }
 
 #if CORTANA_WG_ENABLED
     if (!clockIsSet()) {

@@ -109,9 +109,17 @@ If she misses you, lower `cortanaModelCutoff` in `lib/cortana_wake/src/cortana_m
 
 Like a radio operator: "Copy that." when told something, straight answers to questions, "Negative" for what she can't do, and no closing question. It's `SYSTEM_PROMPT` in `cortana_bridge.py`; `CORTANA_SYSTEM_PROMPT` in `.env` replaces it.
 
-- She isn't connected to lights, locks, timers, messages, news or scores. Keep the "Negative" part of the prompt until she is: without it, `qwen3.5:4b` said "The front door is locked."
+- She isn't connected to lights, locks, music, timers, messages, news or scores. Keep the "Negative" part of the prompt until she is: without it, `qwen3.5:4b` said "The front door is locked."
 - `with_note()` puts the time and what you told her earlier right before each question, because small models get both wrong otherwise.
 - In 63 test replies, `qwen3.5:4b` handled 58 well. Its main slip is forgetting something it was just told. The prompt hasn't been tried on the bigger models yet.
+
+### Reminders and the to-do list
+
+- "Remind me at 5 to call the shop", "Add milk, eggs, and bread to my list", "What's on my list?", "Mark milk as done", "Cancel my 9 o'clock reminder", "Snooze for 20 minutes", "Clear my list" (she asks for "Confirm").
+- **The list lives on the T-Deck** (`src/todo_service.*`, up to 30 items, saved in flash). The To-do screen shows it: tap to tick off, type to add. Done items go away after a day.
+- **When a reminder comes due** (`src/todo_alert.*`): a pop-up with Done and Snooze on any screen, a chime that repeats every minute up to five times, and Cortana says it. Without the PC it still shows and chimes. The lock screen shows the next one.
+- **The PC only understands the words** (`tools/cortana_bridge/cortana_todo.py`). The T-Deck sends its open items with each question (`X-Cortana-Todo`) and carries out the `todo` actions in the reply. This is fixed rules, not the language model, which might claim a reminder was set when it wasn't. She says the time back, so you hear it if she got it wrong.
+- "At 5" means the next 5 o'clock in waking hours. A day without a time means 9 AM. Repeating reminders and "when I get home" aren't supported, and she says so.
 
 ### Weather
 

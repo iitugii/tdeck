@@ -10,7 +10,9 @@ Endpoints
   POST /v1/cortana/talk              body: audio/l16 16 kHz mono  -> JSON
                                      with X-Cortana-Wake: 1, only if "Cortana" was really said
                                      X-Cortana-Weather: the dashboard's forecast, if it has one
+                                     X-Cortana-Todo: its open to-do items; the reply may have "todo" actions
   POST /v1/cortana/ask               {"text": "...", "speak": true} -> JSON
+  POST /v1/cortana/say               {"text": "..."} -> {"audio": ...}, for reminders that come due
   POST /v1/cortana/reset             forget this device's conversation
   GET  /v1/cortana/audio/{id}        raw PCM16 16 kHz mono reply audio
   POST /v1/audio/transcriptions      OpenAI-style (multipart "file") -> {"text"}
@@ -42,6 +44,8 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Uplo
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+
+import cortana_todo
 
 try:  # optional: read settings from a .env file next to this script
     from dotenv import load_dotenv
@@ -293,6 +297,7 @@ def pcm_to_wav(pcm: bytes, rate: int = SAMPLE_RATE) -> bytes:
 # ---------------------------------------------------------- conversation
 _history: dict[str, deque] = defaultdict(lambda: deque(maxlen=MAX_TURNS * 2))
 _audio: dict[str, tuple[float, bytes]] = {}
+_lists = cortana_todo.Lists()
 _state_lock = threading.Lock()
 
 
@@ -337,15 +342,17 @@ def system_message(weather: str = "") -> dict:
     return {"role": "system", "content": prompt + (f"\nYou are talking with {USER_NAME}." if USER_NAME else "")}
 
 
-def with_note(text: str, history: list[dict], weather: str = "") -> str:
+def with_note(text: str, history: list[dict], weather: str = "", todo: str = "", now: datetime | None = None) -> str:
     """The user's words after a note with the time, the weather and what they said before. Small models get these
     wrong when they are further away, such as in the system message. The note isn't kept in the conversation."""
     def day(moment):
         return f"{moment:%A, %B} {moment.day}, {moment.year}"
-    now = datetime.now()
+    now = now or datetime.now()
     note = f"Now: {now:%I:%M %p}, {day(now)}. Tomorrow: {day(now + timedelta(days=1))}.".replace("Now: 0", "Now: ")
     if weather:
         note += f" {weather}"
+    if todo:
+        note += f" {todo}"
     told = [turn["content"] for turn in history if turn["role"] == "user" and not turn["content"].endswith("?")][-6:]
     if told:
         note += " Earlier I told you: " + " ".join(told)
@@ -355,10 +362,16 @@ def with_note(text: str, history: list[dict], weather: str = "") -> str:
 NO_ANSWER = "Sorry, I didn't come up with an answer that time. Please ask me again."
 
 
-async def ask_llm(device: str, text: str, weather: str = "") -> str:
+def remember(device: str, text: str, reply: str) -> None:
+    with _state_lock:
+        _history[device].append({"role": "user", "content": text})
+        _history[device].append({"role": "assistant", "content": reply})
+
+
+async def ask_llm(device: str, text: str, weather: str = "", todo: str = "", now: datetime | None = None) -> str:
     with _state_lock:
         history = list(_history[device])
-    messages = [system_message(weather), *history, {"role": "user", "content": with_note(text, history, weather)}]
+    messages = [system_message(weather), *history, {"role": "user", "content": with_note(text, history, weather, todo, now)}]
     payload = {
         "model": LLM_MODEL,
         "messages": messages,
@@ -387,10 +400,20 @@ async def ask_llm(device: str, text: str, weather: str = "") -> str:
         log.warning("%s gave no answer (finish_reason=%s). If this keeps happening, raise LLM_MAX_TOKENS "
                     "or use a model that doesn't think first.", LLM_MODEL, choice.get("finish_reason"))
         return NO_ANSWER
-    with _state_lock:
-        _history[device].append({"role": "user", "content": text})
-        _history[device].append({"role": "assistant", "content": reply})
+    remember(device, text, reply)
     return reply
+
+
+def ask_list(device: str, text: str, todo: cortana_todo.Todo | None) -> tuple[str, list[dict]] | None:
+    """Reminders and the to-do list, without the language model. None if the text is about something else."""
+    try:
+        done = _lists.handle(device, text, todo) if todo and text else None
+    except Exception:
+        log.exception("Couldn't handle a to-do command")
+        done = "Negative. Something went wrong with the list. Nothing changed.", []
+    if done:
+        remember(device, text, done[0])
+    return done
 
 
 def store_audio(pcm: bytes) -> str:
@@ -403,9 +426,18 @@ def store_audio(pcm: bytes) -> str:
     return audio_id
 
 
-async def answer(device: str, text: str, speak: bool, transcript: str | None = None, weather: str = "") -> dict:
-    reply = await ask_llm(device, text, weather_words(weather)) if text else ""
+async def answer(device: str, text: str, speak: bool, transcript: str | None = None, weather: str = "",
+                 todo: str = "") -> dict:
+    items = cortana_todo.parse_todo(todo, datetime.now())
+    if done := ask_list(device, text, items):
+        reply, actions = done
+    else:
+        words = items.in_words() if items and cortana_todo.about_list(text) else ""
+        reply = await ask_llm(device, text, weather_words(weather), words, items and items.now) if text else ""
+        actions = []
     result = {"transcript": transcript if transcript is not None else text, "reply": reply, "audio": ""}
+    if actions:
+        result["todo"] = actions
     if speak and reply:
         try:
             pcm = await run_in_threadpool(synthesize, reply)
@@ -435,6 +467,10 @@ class AskBody(BaseModel):
     speak: bool = True
 
 
+class SayBody(BaseModel):
+    text: str
+
+
 class SpeechBody(BaseModel):
     input: str
     model: str | None = None
@@ -448,7 +484,7 @@ def health():
 
 @app.post("/v1/cortana/talk", dependencies=[Depends(require_token)])
 async def talk(request: Request, device: str = Depends(device_id), x_cortana_wake: str = Header(default=""),
-               x_cortana_weather: str = Header(default="")):
+               x_cortana_weather: str = Header(default=""), x_cortana_todo: str = Header(default="")):
     body = await request.body()
     if len(body) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Recording too long")
@@ -465,12 +501,20 @@ async def talk(request: Request, device: str = Depends(device_id), x_cortana_wak
         transcript = command[0].upper() + command[1:]
     if not transcript:
         return {"transcript": "", "reply": "", "audio": ""}
-    return await answer(device, transcript, speak=True, transcript=transcript, weather=x_cortana_weather)
+    return await answer(device, transcript, speak=True, transcript=transcript, weather=x_cortana_weather,
+                        todo=x_cortana_todo)
 
 
 @app.post("/v1/cortana/ask", dependencies=[Depends(require_token)])
-async def ask(body: AskBody, device: str = Depends(device_id), x_cortana_weather: str = Header(default="")):
-    return await answer(device, body.text.strip()[:2000], speak=body.speak, weather=x_cortana_weather)
+async def ask(body: AskBody, device: str = Depends(device_id), x_cortana_weather: str = Header(default=""),
+              x_cortana_todo: str = Header(default="")):
+    return await answer(device, body.text.strip()[:2000], speak=body.speak, weather=x_cortana_weather, todo=x_cortana_todo)
+
+
+@app.post("/v1/cortana/say", dependencies=[Depends(require_token)])
+def say(body: SayBody):
+    text = cortana_todo.to_you(clean_reply(body.text)[:300])
+    return {"audio": f"/v1/cortana/audio/{store_audio(synthesize(text))}" if text else ""}
 
 
 @app.post("/v1/cortana/reset", dependencies=[Depends(require_token)])

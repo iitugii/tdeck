@@ -7,9 +7,12 @@
 #include "theme.h"
 #include "device_status.h"
 #include "weather_service.h"
+#include "todo_service.h"
+#include "todo_alert.h"
 #include "clock_service.h"
 #include "wifi_manager.h"
 #include "screens/lock_screen.h"
+#include "screens/home_screen.h"
 #include "screens/weather_screen.h"
 #include "cortana/cortana_audio.h"
 #include "cortana/cortana_client.h"
@@ -77,6 +80,12 @@ static void trackballRead(lv_indev_t *indev, lv_indev_data_t *data)
             data->key = lastKey;
             return;
         }
+        if (ScreenManagerCurrent() == AppScreen::Home && (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)) {
+            HomeScreenMovePage(key == LV_KEY_RIGHT ? 1 : -1);
+            data->state = LV_INDEV_STATE_RELEASED;
+            data->key = lastKey;
+            return;
+        }
         lastKey = key;
         data->state = LV_INDEV_STATE_PRESSED;
         if (ScreenManagerCurrent() == AppScreen::Lock && (key == LV_KEY_RIGHT || key == LV_KEY_ENTER))
@@ -108,6 +117,12 @@ static void keyboardRead(lv_indev_t *indev, lv_indev_data_t *data)
 static void setupLvgl()
 {
     lv_init();
+    // A second heap in PSRAM. The built-in 64 KB isn't enough for a full to-do list with a pop-up over it,
+    // and LVGL crashes when it runs out.
+    constexpr size_t extraHeapBytes = 64 * 1024;
+    void *extraHeap = heap_caps_malloc(extraHeapBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (extraHeap == nullptr || lv_mem_add_pool(extraHeap, extraHeapBytes) == nullptr)
+        Serial.println("Dashboard: no extra LVGL memory");
     lv_tick_set_cb([]() -> uint32_t { return millis(); });
     lv_group_t *group = lv_group_create();
     lv_group_set_default(group);
@@ -194,9 +209,11 @@ void setup()
 
     Serial.println("Dashboard: initializing LVGL");
     WeatherServiceInit();
+    TodoInit();
     setupLvgl();
     ScreenManagerInit();
     CortanaHandsFreeInit();
+    TodoAlertInit();
     Serial.println("Dashboard: lock screen created");
 }
 
@@ -208,6 +225,7 @@ void loop()
     WeatherServiceKeepFresh((CortanaHandsFreeOn() || ScreenManagerCurrent() == AppScreen::Cortana) && !CortanaClientBusy());
     WeatherServiceUpdate();
     ClockServiceUpdate();
+    TodoUpdate();
     lv_timer_handler();
     delay(5);
 }

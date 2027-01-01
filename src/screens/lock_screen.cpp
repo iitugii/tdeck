@@ -1,6 +1,8 @@
 #include "lock_screen.h"
+#include <string.h>
 #include "../theme.h"
 #include "../screen_manager.h"
+#include "../todo_service.h"
 
 static void unlock(lv_event_t *e)
 {
@@ -21,6 +23,16 @@ static void favoritesEvent(lv_event_t *e)
     if (hidden) lv_obj_remove_flag(panel, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
 }
+
+static void updateTodo(lv_timer_t *timer)
+{
+    lv_obj_t *label = static_cast<lv_obj_t *>(lv_timer_get_user_data(timer));
+    char line[96];
+    TodoSummary(line, sizeof(line));
+    if (strcmp(lv_label_get_text(label), line) != 0) lv_label_set_text(label, line);
+}
+
+static void deleteTimer(lv_event_t *e) { lv_timer_delete(static_cast<lv_timer_t *>(lv_event_get_user_data(e))); }
 
 void LockScreenCreate(lv_obj_t *parent)
 {
@@ -45,8 +57,13 @@ void LockScreenCreate(lv_obj_t *parent)
     lv_obj_set_pos(glance1, 6, 118);
 
     lv_obj_t *glance2 = lv_label_create(parent);
-    lv_label_set_text(glance2, "Messages 3  |  Salons $1,284");
-    lv_obj_set_style_text_color(glance2, TDECK_MUTED, 0);
+    lv_label_set_text(glance2, "");
+    lv_obj_set_size(glance2, 308, 17);
+    lv_label_set_long_mode(glance2, LV_LABEL_LONG_DOT);
+    lv_timer_t *timer = lv_timer_create(updateTodo, 1000, glance2);
+    lv_obj_add_event_cb(glance2, deleteTimer, LV_EVENT_DELETE, timer);
+    updateTodo(timer);
+    lv_obj_set_style_text_color(glance2, TDECK_ACCENT_2, 0);
     lv_obj_set_style_text_font(glance2, &lv_font_montserrat_14, 0);
     lv_obj_set_pos(glance2, 6, 138);
 
