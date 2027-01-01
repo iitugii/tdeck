@@ -12,6 +12,7 @@ enum class WifiAttempt { None, Connecting, Connected, Failed };
 
 constexpr size_t wifiMaxSaved = 10;
 constexpr size_t wifiMaxResults = 24;
+constexpr int wifiWeakSignal = -75;     // dBm; below this connections often fail
 
 void WifiManagerInit(const char *preferencesNamespace = "tdeck");
 void WifiManagerUpdate();

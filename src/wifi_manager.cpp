@@ -32,7 +32,6 @@ constexpr RadioWay ways[] = {
 };
 // Below this, lower power only makes the router hear less.
 constexpr int lowPowerSignal = -65;
-constexpr int weakSignal = -75;
 constexpr uint8_t wayCount = sizeof(ways) / sizeof(ways[0]);
 
 struct SavedNetwork {
@@ -507,7 +506,7 @@ const char *WifiManagerNetwork()
 WifiFailure WifiManagerFailure()
 {
     // A weak link also breaks the password exchange, so it comes before blaming the password.
-    if (signalStrength != 0 && signalStrength < weakSignal) return WifiFailure::WeakSignal;
+    if (signalStrength != 0 && signalStrength < wifiWeakSignal) return WifiFailure::WeakSignal;
     if (passwordRefused) return WifiFailure::Password;
     return drops > 0 && notFound == drops ? WifiFailure::NotFound : WifiFailure::NoAnswer;
 }

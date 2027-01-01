@@ -3,6 +3,7 @@
 #include "cortana_link.h"
 #include "../todo_service.h"
 #include "../weather_service.h"
+#include "../wifi_manager.h"
 #include <cortana_wake.h>
 #include <Arduino.h>
 #include <WiFi.h>
@@ -132,6 +133,41 @@ bool connectHome()
     return false;
 }
 
+// The signal in dBm if it is weak enough to explain a failure, otherwise 0. `before` is from before the failure,
+// because there is nothing to measure once the Wi-Fi has dropped.
+int weakSignal(int before)
+{
+    int now = WifiManagerSignal();
+    int signal = now != 0 ? now : before;
+    return signal < wifiWeakSignal ? signal : 0;
+}
+
+void setLinkError(int signal, const char *otherwise)
+{
+    char msg[64];
+    if (signal) snprintf(msg, sizeof(msg), "Weak Wi-Fi (%d dBm)", signal);
+    setState(CortanaState::Error, signal ? msg : otherwise);
+}
+
+// The Wi-Fi manager reconnects by itself; this only waits for it.
+bool waitForWifi()
+{
+    constexpr uint32_t longestWait = 15000;
+    uint32_t started = millis();
+    while (WiFi.status() != WL_CONNECTED) {
+        if (cancelled || !WifiManagerEnabled() || millis() - started > longestWait) return false;
+        delay(100);
+    }
+    return true;
+}
+
+// The request didn't get to the PC in full, so sending it again can't make her answer twice.
+bool notSent(int code)
+{
+    return code == HTTPC_ERROR_CONNECTION_REFUSED || code == HTTPC_ERROR_SEND_HEADER_FAILED ||
+           code == HTTPC_ERROR_SEND_PAYLOAD_FAILED;
+}
+
 // Streams raw 16 kHz mono PCM from the bridge straight to the speaker.
 void playReply(const String &audioPath)
 {
@@ -179,8 +215,13 @@ void playReply(const String &audioPath)
     http.end();
 }
 
-Answer handleAnswer(HTTPClient &http, int code, const char *typedQuestion)
+Answer handleAnswer(HTTPClient &http, int code, const char *typedQuestion, int signal)
 {
+    if (code < 0) {                            // no answer at all; the codes are HTTPC_ERROR_... in HTTPClient.h
+        http.end();
+        setLinkError(signal, code == HTTPC_ERROR_READ_TIMEOUT ? "Home PC took too long" : "Lost connection to home PC");
+        return Answer::Done;
+    }
     if (code != 200) {
         char msg[64];
         snprintf(msg, sizeof(msg), code == 401 ? "Bridge rejected the token" : "Bridge error %d", code);
@@ -210,6 +251,50 @@ Answer handleAnswer(HTTPClient &http, int code, const char *typedQuestion)
     }
     playReply(audio);
     setState(CortanaState::Idle, idleStatus());
+    return Answer::Done;
+}
+
+// Sends a question and handles the answer. If the connection breaks before all of it was sent, it waits for the
+// Wi-Fi and sends the same data again.
+Answer sendQuestion(const char *path, const char *contentType, uint8_t *data, size_t size, bool checkWakeWord,
+                    const char *typedQuestion)
+{
+    constexpr int tries = 3;
+    int signal = 0;
+    for (int attempt = 1; !cancelled; attempt++) {
+        bool last = attempt == tries;
+        if (attempt == 1) setState(CortanaState::Connecting, "Reaching home...");
+        else setState(CortanaState::Connecting, weakSignal(signal) ? "Weak Wi-Fi, trying again..." : "Trying again...");
+        if (!waitForWifi()) {
+            if (!cancelled) setLinkError(weakSignal(signal), "No Wi-Fi");
+            break;
+        }
+        signal = WiFi.RSSI();
+        if (CortanaLinkEnsure()) {
+            if (cancelled) break;
+            setState(CortanaState::Thinking, "Thinking...");
+            HTTPClient http;
+            http.setTimeout(65000);            // max for HTTPClient (uint16_t ms); STT + LLM can take a while
+            if (!http.begin(url(path))) {
+                setState(CortanaState::Error, "HTTP setup failed");
+                return Answer::Done;
+            }
+            addHeaders(http);
+            http.addHeader("Content-Type", contentType);
+            addContext(http);
+            if (checkWakeWord) http.addHeader("X-Cortana-Wake", "1");
+            int code = http.POST(data, size);
+            if (code < 0) Serial.printf("Cortana: try %d of %d failed (%d), signal %d dBm\n", attempt, tries, code,
+                                        WifiManagerSignal());
+            if (last || !notSent(code)) return handleAnswer(http, code, typedQuestion, weakSignal(signal));
+            http.end();
+        } else if (last || (WiFi.status() == WL_CONNECTED && !weakSignal(signal))) {
+            // With a good signal the PC is off or Cortana isn't running, so trying again won't help.
+            setLinkError(weakSignal(signal), "No answer from " CORTANA_BRIDGE_HOST);
+            return Answer::Done;
+        }
+    }
+    if (cancelled) setState(CortanaState::Idle, idleStatus());
     return Answer::Done;
 }
 
@@ -271,20 +356,8 @@ size_t record(size_t count, const RecordRules &rules)
 
 Answer sendRecording(size_t count, bool checkWakeWord)
 {
-    if (!connectHome()) return Answer::Done;
-    setState(CortanaState::Thinking, "Thinking...");
-    HTTPClient http;
-    http.setTimeout(65000);                    // max for HTTPClient (uint16_t ms); STT + LLM can take a while
-    if (!http.begin(url("/v1/cortana/talk"))) {
-        setState(CortanaState::Error, "HTTP setup failed");
-        return Answer::Done;
-    }
-    addHeaders(http);
-    http.addHeader("Content-Type", "audio/l16; rate=16000; channels=1");
-    addContext(http);
-    if (checkWakeWord) http.addHeader("X-Cortana-Wake", "1");
-    int code = http.POST(reinterpret_cast<uint8_t *>(recordBuf), count * sizeof(int16_t));
-    return handleAnswer(http, code, nullptr);
+    return sendQuestion("/v1/cortana/talk", "audio/l16; rate=16000; channels=1",
+                        reinterpret_cast<uint8_t *>(recordBuf), count * sizeof(int16_t), checkWakeWord, nullptr);
 }
 
 void doListen()
@@ -396,21 +469,12 @@ void doAsk(const char *text)
 {
     startConversation(false);
     setText(text, "");
-    if (!connectHome()) return;
-    setState(CortanaState::Thinking, "Thinking...");
-    HTTPClient http;
-    http.setTimeout(65000);
-    if (!http.begin(url("/v1/cortana/ask"))) { setState(CortanaState::Error, "HTTP setup failed"); return; }
-    addHeaders(http);
-    addContext(http);
-    http.addHeader("Content-Type", "application/json");
     DynamicJsonDocument req(1024);
     req["text"] = text;
     req["speak"] = true;
     String body;
     serializeJson(req, body);
-    int code = http.POST(body);
-    handleAnswer(http, code, text);
+    sendQuestion("/v1/cortana/ask", "application/json", reinterpret_cast<uint8_t *>(&body[0]), body.length(), false, text);
 }
 
 void doReset()
